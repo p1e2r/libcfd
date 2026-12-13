@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- WebSocket and TCP streams no longer hang when the origin stops reading until its own replies are read. Each direction of a stream used to wait while the other one was blocked on a write, so both sides could wait on each other forever.
+
 ## 0.4.1
 
 ### Fixes

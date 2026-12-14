@@ -14,6 +14,7 @@
 - Remote configuration pushes with a version no newer than the one already applied are ignored, as in cloudflared. Each push is handled in its own stream task, so two quick pushes could be applied out of order, leaving the older configuration in place and calling `on_remote_configuration` with it last.
 - HTTP and WebSocket requests over HTTP/2 carry a `Host` header, as they do over QUIC. The edge sends the host only as the HTTP/2 `:authority`, so handlers that route by `Host` found none after a fallback to HTTP/2.
 - quiche: a request stream that libcfd gives up on (a malformed request, an origin error, an RPC stream that ends) is now finished and stops receiving, as with quinn. The edge used to wait on it until its own timeout, and leftover request bytes could make the same stream be served again as a new, garbled request.
+- quiche: dropping a connection (a failed or timed-out registration, or a cancelled run) sends the edge a CONNECTION_CLOSE, as quinn does. The edge used to keep routing requests to the dead connection until its idle timeout.
 
 ## 0.4.1
 

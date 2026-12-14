@@ -40,12 +40,23 @@ pub(crate) struct QuicConnection {
     pub(crate) inner: Arc<Mutex<Inner>>,
     notify: Arc<Notify>,
     sequence_tx: watch::Sender<u64>,
+    socket: Arc<UdpSocket>,
     driver: crate::edge::OwnedTask<()>,
 }
 
 impl Drop for QuicConnection {
     fn drop(&mut self) {
         self.close();
+        // The driver is aborted with the connection, so send the
+        // CONNECTION_CLOSE here; otherwise the edge keeps routing to this
+        // connection until its idle timeout.
+        let mut guard = self.inner.lock().unwrap();
+        let mut packet = [0u8; MAXIMUM_DATAGRAM_SIZE as usize];
+        while let Ok((written, send_information)) = guard.connection.send(&mut packet) {
+            let _ = self
+                .socket
+                .try_send_to(&packet[..written], send_information.to);
+        }
     }
 }
 
@@ -56,11 +67,11 @@ impl QuicConnection {
         ca_certificate_pem: Option<&[u8]>,
         configure_socket: Option<&ConfigureSocket>,
     ) -> Result<QuicConnection> {
-        let socket = UdpSocket::from_std(socket::bind_udp(
+        let socket = Arc::new(UdpSocket::from_std(socket::bind_udp(
             peer,
             SocketPurpose::Edge,
             configure_socket,
-        )?)?;
+        )?)?);
         socket.connect(peer).await?;
         let local = socket.local_addr()?;
 
@@ -109,7 +120,7 @@ impl QuicConnection {
         let (sequence_tx, _) = watch::channel(0u64);
 
         let driver = crate::edge::OwnedTask::spawn(drive(
-            socket,
+            socket.clone(),
             inner.clone(),
             notify.clone(),
             sequence_tx.clone(),
@@ -119,6 +130,7 @@ impl QuicConnection {
             inner,
             notify,
             sequence_tx,
+            socket,
             driver,
         };
         connection.wait_established().await?;
@@ -225,7 +237,7 @@ impl QuicConnection {
 const WRITER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) async fn drive(
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     inner: Arc<Mutex<Inner>>,
     notify: Arc<Notify>,
     sequence_tx: watch::Sender<u64>,

@@ -120,8 +120,9 @@ async fn quiche_close_and_wait_emits_connection_close_before_stopping_driver() {
     }));
     let notify = Arc::new(Notify::new());
     let (sequence_tx, mut sequence_rx) = watch::channel(0);
+    let socket = Arc::new(socket);
     let driver = crate::edge::OwnedTask::spawn(drive(
-        socket,
+        socket.clone(),
         inner.clone(),
         notify.clone(),
         sequence_tx.clone(),
@@ -130,6 +131,7 @@ async fn quiche_close_and_wait_emits_connection_close_before_stopping_driver() {
         inner,
         notify,
         sequence_tx,
+        socket,
         driver,
     };
 
@@ -181,8 +183,9 @@ async fn driven_pair() -> (QuicConnection, quiche::Connection, UdpSocket) {
     }));
     let notify = Arc::new(Notify::new());
     let (sequence_tx, _) = watch::channel(0);
+    let socket = Arc::new(socket);
     let driver = crate::edge::OwnedTask::spawn(drive(
-        socket,
+        socket.clone(),
         inner.clone(),
         notify.clone(),
         sequence_tx.clone(),
@@ -191,6 +194,7 @@ async fn driven_pair() -> (QuicConnection, quiche::Connection, UdpSocket) {
         inner,
         notify,
         sequence_tx,
+        socket,
         driver,
     };
     (connection, server, peer_socket)
@@ -298,5 +302,32 @@ async fn quiche_released_stream_is_not_accepted_again() {
     assert!(
         accepted_again.is_err(),
         "a finished stream must not be accepted again, got {accepted_again:?}"
+    );
+}
+
+#[tokio::test]
+async fn quiche_dropped_connection_sends_connection_close() {
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    // Let the driver park, as it does while the connection serves requests.
+    exchange(&mut server, &peer_socket).await;
+    drop(connection);
+
+    let mut packet = [0u8; 65535];
+    let to = peer_socket.local_addr().unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let (length, from) = peer_socket.recv_from(&mut packet).await.unwrap();
+            let _ = server.recv(&mut packet[..length], quiche::RecvInfo { from, to });
+            if let Some(error) = server.peer_error() {
+                assert!(error.is_app);
+                assert_eq!(error.error_code, 0);
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        received.is_ok(),
+        "the edge must receive CONNECTION_CLOSE when the connection is dropped"
     );
 }

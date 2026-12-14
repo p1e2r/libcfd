@@ -30,6 +30,7 @@
 - HTTP/2: the lock file moves h2 to 0.4.21. Versions before 0.4.16 queued empty DATA frames from the peer without limit (RUSTSEC-2026-0258), so an edge connection could grow memory on a stream libcfd was not reading.
 - The lock file moves serde_json to 1.0.157, tokio to 1.54.2, and serde and pin-project-lite off yanked releases, so `cargo audit` reports nothing. The serde_json advisories (RUSTSEC-2026-0649, -0650, -0659) and the tokio one (RUSTSEC-2026-0386) do not affect libcfd itself: it does not enable `raw_value`, deserialize maps with `bool` keys, or use `AsyncFd`.
 - HTTP/2: when an origin handler fails, or no handler exists for a WebSocket or TCP request, libcfd answers with a bodyless 502 marked as coming from cloudflared, as cloudflared does, so the edge shows its own error page. It used to send the failure message as the body of a response marked as coming from the origin, so visitors could read internal details such as upstream addresses or error text; over QUIC the message already travelled in the protocol's error field, not as a body. The message is now logged at debug level.
+- Error messages built from a quick tunnel API response (the body of an HTTP error status, or the service's own error message) keep at most 512 characters and escape control characters. They used to carry the whole body, up to 1 MiB, with raw line breaks and terminal escape sequences, so a hostile or misconfigured service could flood logs or forge log lines through them.
 
 ## 0.4.1
 

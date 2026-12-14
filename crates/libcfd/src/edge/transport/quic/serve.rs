@@ -225,7 +225,10 @@ async fn handle_rpc_stream(
     stream: QuicStream,
     configuration_handler: &EdgeConfigurationHandler,
 ) -> Result<()> {
-    serve_rpc_stream(stream, configuration_handler, RPC_TIMEOUT).await
+    let result = serve_rpc_stream(stream.clone(), configuration_handler, RPC_TIMEOUT).await;
+    // cloudflared closes the RPC stream gracefully however the exchange ended.
+    stream.finish();
+    result
 }
 
 /// Serves an edge RPC stream for at most `timeout`, then lets it close, as

@@ -27,7 +27,7 @@ pub(crate) struct QuicStream {
 }
 
 /// State shared by every handle to one stream. Dropping the last handle
-/// releases the stream the way quinn does when its halves drop.
+/// releases the stream.
 struct Shared {
     inner: Arc<Mutex<Inner>>,
     notify: Arc<Notify>,
@@ -35,6 +35,7 @@ struct Shared {
     // EOF belongs to the stream, not one clone: request-body and drain
     // handles may observe the same receive side in succession.
     read_eof: AtomicBool,
+    finished: AtomicBool,
 }
 
 impl Drop for Shared {
@@ -47,9 +48,10 @@ impl Drop for Shared {
             guard.accepted.remove(&self.stream_identifier);
         }
         if !guard.closed {
-            // Stop the peer sending what nobody will read, and end the write
-            // side so the peer is not left waiting; both are no-ops for a
-            // stream already finished, reset or collected.
+            // Stop the peer sending what nobody will read, and reset a write
+            // side that was never finished: a FIN would pass a response cut
+            // short (an aborted or panicked task) off as complete. Both are
+            // no-ops for a stream already reset or collected.
             if !self.read_eof.load(Ordering::Relaxed) {
                 let _ = guard.connection.stream_shutdown(
                     self.stream_identifier,
@@ -57,9 +59,13 @@ impl Drop for Shared {
                     0,
                 );
             }
-            let _ = guard
-                .connection
-                .stream_send(self.stream_identifier, &[], true);
+            if !self.finished.load(Ordering::Relaxed) {
+                let _ = guard.connection.stream_shutdown(
+                    self.stream_identifier,
+                    quiche::Shutdown::Write,
+                    0,
+                );
+            }
         }
         drop(guard);
         self.notify.notify_waiters();
@@ -78,6 +84,7 @@ impl QuicStream {
                 notify,
                 stream_identifier,
                 read_eof: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
             }),
         }
     }
@@ -89,6 +96,7 @@ impl QuicStream {
 
     /// Sends a FIN for the write side.
     pub(crate) fn finish(&self) {
+        self.shared.finished.store(true, Ordering::Relaxed);
         let mut guard = self.shared.inner.lock().unwrap();
         if !guard.closed {
             let _ = guard

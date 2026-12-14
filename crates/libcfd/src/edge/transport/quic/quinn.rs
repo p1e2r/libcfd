@@ -10,6 +10,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -194,6 +195,20 @@ pub(crate) struct QuicStream {
 struct StreamHalves {
     send: Mutex<Option<quinn::SendStream>>,
     receive: Mutex<Option<quinn::RecvStream>>,
+    finished: AtomicBool,
+}
+
+impl Drop for StreamHalves {
+    fn drop(&mut self) {
+        // quinn finishes a send stream on drop, which would pass a response
+        // cut short (an aborted or panicked task) off as complete; reset it
+        // unless it was finished on purpose.
+        if !*self.finished.get_mut()
+            && let Some(send) = self.send.get_mut().unwrap().as_mut()
+        {
+            let _ = send.reset(VarInt::from_u32(0));
+        }
+    }
 }
 
 impl QuicStream {
@@ -202,6 +217,7 @@ impl QuicStream {
             halves: Arc::new(StreamHalves {
                 send: Mutex::new(send),
                 receive: Mutex::new(receive),
+                finished: AtomicBool::new(false),
             }),
         }
     }
@@ -229,6 +245,7 @@ impl QuicStream {
 
     /// Sends a FIN for the write side.
     pub(crate) fn finish(&self) {
+        self.halves.finished.store(true, Ordering::Relaxed);
         if let Some(send) = self.halves.send.lock().unwrap().as_mut() {
             let _ = send.finish();
         }

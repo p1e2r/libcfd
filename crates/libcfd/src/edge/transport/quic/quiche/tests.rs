@@ -31,6 +31,8 @@ fn self_signed_server_config() -> quiche::Config {
     let mut configuration =
         quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, server_tls).unwrap();
     configuration.set_application_protos(&[EDGE_ALPN]).unwrap();
+    configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
+    configuration.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
     configuration
 }
 
@@ -249,7 +251,7 @@ async fn accept_and_read(
 }
 
 #[tokio::test]
-async fn quiche_dropped_stream_is_finished_and_stopped() {
+async fn quiche_dropped_stream_is_ended_and_stopped() {
     let (connection, mut server, peer_socket) = driven_pair().await;
     // Server-initiated bidirectional stream: a request the client abandons.
     server.stream_send(1, b"unread request", false).unwrap();
@@ -262,7 +264,10 @@ async fn quiche_dropped_stream_is_finished_and_stopped() {
     let outcome = tokio::time::timeout(Duration::from_secs(2), async {
         while !(finished && stopped) {
             exchange(&mut server, &peer_socket).await;
-            if matches!(server.stream_recv(1, &mut buffer), Ok((0, true))) {
+            if matches!(
+                server.stream_recv(1, &mut buffer),
+                Ok((0, true)) | Err(quiche::Error::StreamReset(_))
+            ) {
                 finished = true;
             }
             // STOP_SENDING makes the stream unwritable (or, once the FIN was
@@ -330,4 +335,66 @@ async fn quiche_dropped_connection_sends_connection_close() {
         received.is_ok(),
         "the edge must receive CONNECTION_CLOSE when the connection is dropped"
     );
+}
+
+/// How the server saw the client end a stream: the bytes it received, and
+/// whether the stream ended with a FIN (`true`) or a reset (`false`).
+async fn server_reads_to_end(
+    server: &mut quiche::Connection,
+    peer_socket: &UdpSocket,
+    stream_identifier: u64,
+) -> (Vec<u8>, bool) {
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            exchange(server, peer_socket).await;
+            loop {
+                match server.stream_recv(stream_identifier, &mut buffer) {
+                    Ok((length, finished)) => {
+                        received.extend_from_slice(&buffer[..length]);
+                        if finished {
+                            return true;
+                        }
+                    }
+                    Err(quiche::Error::StreamReset(_)) => return false,
+                    Err(quiche::Error::Done) => break,
+                    Err(error) => panic!("unexpected stream error: {error:?}"),
+                }
+            }
+        }
+    })
+    .await
+    .map(|finished| (received, finished))
+    .expect("the stream must end")
+}
+
+#[tokio::test]
+async fn quiche_stream_dropped_before_finish_is_reset() {
+    use futures_util::io::AsyncWriteExt;
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    server.stream_send(1, b"request", true).unwrap();
+    let mut stream = accept_and_read(&connection, &mut server, &peer_socket).await;
+    // A response cut short, as when its task is aborted or panics.
+    stream.write_all(b"partial response").await.unwrap();
+    drop(stream);
+    let (_, finished) = server_reads_to_end(&mut server, &peer_socket, 1).await;
+    assert!(
+        !finished,
+        "a response dropped before finish must be reset, not ended cleanly"
+    );
+}
+
+#[tokio::test]
+async fn quiche_finished_stream_keeps_its_fin_when_dropped() {
+    use futures_util::io::AsyncWriteExt;
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    server.stream_send(1, b"request", true).unwrap();
+    let mut stream = accept_and_read(&connection, &mut server, &peer_socket).await;
+    stream.write_all(b"whole response").await.unwrap();
+    stream.finish();
+    drop(stream);
+    let (received, finished) = server_reads_to_end(&mut server, &peer_socket, 1).await;
+    assert!(finished);
+    assert_eq!(received, b"whole response");
 }

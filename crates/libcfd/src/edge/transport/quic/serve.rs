@@ -9,8 +9,10 @@ use libcfd_rpc::quic::{
     HTTP_METHOD_KEY, HTTP_STATUS_KEY, PROTOCOL_V1, RPC_STREAM_PROTOCOL_SIGNATURE,
     read_connect_request, write_connect_response,
 };
+use libcfd_rpc::{AsyncStream, CloudflaredHandler};
 
 use crate::edge::configuration::EdgeConfigurationHandler;
+use crate::edge::control::RPC_TIMEOUT;
 use crate::edge::transport::quic::{QuicConnection, QuicStream};
 use crate::error::{Error, Result};
 use crate::origin::{
@@ -220,12 +222,28 @@ async fn handle_quic_tcp(
 /// remotely managed tunnel configuration (and UDP session methods, which
 /// libcfd answers with an error).
 async fn handle_rpc_stream(
-    mut stream: QuicStream,
+    stream: QuicStream,
     configuration_handler: &EdgeConfigurationHandler,
 ) -> Result<()> {
-    libcfd_rpc::serve_cloudflared(&mut stream, configuration_handler)
-        .await
-        .map_err(Error::from)
+    serve_rpc_stream(stream, configuration_handler, RPC_TIMEOUT).await
+}
+
+/// Serves an edge RPC stream for at most `timeout`, then lets it close, as
+/// cloudflared bounds each edge RPC stream by its RPC timeout. Otherwise a
+/// stream the edge leaves open holds a task and an incoming-stream slot for
+/// the rest of the connection.
+async fn serve_rpc_stream<S: AsyncStream>(
+    mut stream: S,
+    handler: &impl CloudflaredHandler,
+    timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(timeout, libcfd_rpc::serve_cloudflared(&mut stream, handler)).await {
+        Ok(result) => result.map_err(Error::from),
+        Err(_) => {
+            tracing::debug!("closing edge RPC stream after {timeout:?}");
+            Ok(())
+        }
+    }
 }
 
 async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
@@ -349,6 +367,32 @@ mod tests {
         assert_eq!(request.uri, "http://example.com/path");
         assert_eq!(request.headers[http::header::HOST], "example.com");
         assert_eq!(request.headers["content-type"], "text/plain");
+    }
+
+    #[tokio::test]
+    async fn rpc_stream_left_open_by_the_edge_is_closed_after_the_timeout() {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let (connector, edge) = tokio::io::duplex(64 * 1024);
+        let handler = EdgeConfigurationHandler::new(None);
+        let serving = serve_rpc_stream(connector.compat(), &handler, Duration::from_millis(100));
+        let edge_session = async {
+            let mut client = libcfd_rpc::RpcClient::new(edge.compat());
+            client.bootstrap().await.unwrap();
+            // The edge keeps the stream open without further calls.
+            std::future::pending::<()>().await;
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = serving => result,
+                () = edge_session => unreachable!(),
+            }
+        })
+        .await;
+        assert!(
+            matches!(outcome, Ok(Ok(()))),
+            "an idle edge RPC stream must be released after the timeout"
+        );
     }
 
     #[test]

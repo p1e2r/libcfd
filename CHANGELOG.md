@@ -6,6 +6,7 @@
 
 - WebSocket and TCP streams no longer hang when the origin stops reading until its own replies are read. Each direction of a stream used to wait while the other one was blocked on a write, so both sides could wait on each other forever.
 - Edge discovery keeps waiting when a DNS reply for another query arrives first, as standard resolvers do. It used to give up on that reply, so the tunnel fell back to the default edge hostnames and lost the configured region.
+- HTTP/2 answers the edge's configuration pushes with cloudflared's reply, `{"lastAppliedVersion":N,"err":null}`. It used to send `latestAppliedVersion` and an empty-string `err`, so the edge could not read which configuration version the connection applied.
 
 ## 0.4.1
 

@@ -155,10 +155,18 @@ async fn handle_h2_configuration(
             error: format!("config update body is not valid JSON: {error}"),
         },
     };
-    let reply = serde_json::to_string(&serde_json::json!({
-        "latestAppliedVersion": response.latest_applied_version,
-        "err": response.error,
-    }))
+    // cloudflared's reply: `{"lastAppliedVersion":N,"err":null}` on success.
+    #[derive(serde::Serialize)]
+    struct ConfigurationUpdateReply<'a> {
+        #[serde(rename = "lastAppliedVersion")]
+        last_applied_version: i32,
+        #[serde(rename = "err")]
+        error: Option<&'a str>,
+    }
+    let reply = serde_json::to_string(&ConfigurationUpdateReply {
+        last_applied_version: response.latest_applied_version,
+        error: (!response.error.is_empty()).then_some(response.error.as_str()),
+    })
     .map_err(|error| Error::h2(error.to_string()))?;
     let send = respond
         .send_response(http::Response::new(()), false)
@@ -238,6 +246,42 @@ fn request_host(parts: &http::request::Parts) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn configuration_update_reply_matches_cloudflared() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(|_: Request, _: HttpResponder| {});
+        let request = http::Request::post("http://localhost/")
+            .header(INTERNAL_UPGRADE_HEADER, super::super::CONFIGURATION_UPDATE)
+            .body(())
+            .unwrap();
+        let (response, mut send) = client.send_request(request, false).unwrap();
+        send.send_data(
+            Bytes::from_static(br#"{"version":2,"config":{"ingress":[]}}"#),
+            true,
+        )
+        .unwrap();
+        let serving = async {
+            let (request, respond) = server.accept().await.unwrap().unwrap();
+            handle_stream(request, respond, shared).await.unwrap();
+            std::future::poll_fn(|context| server.poll_closed(context)).await
+        };
+        let reply = async {
+            let response = response.await.unwrap();
+            test_support::read_body(response.into_body()).await.unwrap()
+        };
+        let reply = tokio::select! {
+            reply = reply => reply,
+            _ = serving => panic!("connection closed before the reply"),
+        };
+        assert_eq!(
+            String::from_utf8(reply).unwrap(),
+            r#"{"lastAppliedVersion":2,"err":null}"#
+        );
+    }
 
     #[test]
     fn h2_status_remapper_maps_switching_protocols_to_ok() {

@@ -239,6 +239,56 @@ fn classify(headers: &http::HeaderMap) -> StreamType {
     StreamType::Http
 }
 
+/// An in-memory HTTP/2 edge for tests: libcfd serves, the test drives the
+/// edge's client side.
+#[cfg(all(test, feature = "quick-tunnel"))]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::origin::HttpOrigin;
+
+    pub(crate) fn shared(origin: impl HttpOrigin + 'static) -> Arc<H2Shared> {
+        Arc::new(H2Shared {
+            tunnel: Arc::new(Tunnel::quick(crate::tunnel::sample_quick_tunnel())),
+            origin: Arc::new(Origin::http(origin)),
+            registration_options: Arc::new(RegistrationOptions::default()),
+            configuration_json: Arc::new(Vec::new()),
+            configuration_handler: Arc::new(EdgeConfigurationHandler::new(None)),
+            shutdown: Arc::new(Event::new()),
+            control_shutdown: Arc::new(Event::new()),
+            registered: Event::new(),
+            grace_period: Duration::from_secs(5),
+        })
+    }
+
+    /// Returns libcfd's server connection and the edge's client handle; the
+    /// client connection is driven by a spawned task.
+    pub(crate) async fn pair() -> (
+        h2::server::Connection<tokio::io::DuplexStream, Bytes>,
+        h2::client::SendRequest<Bytes>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(h2::server::handshake(server_io));
+        let (client, connection) = h2::client::handshake(client_io).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (server.await.unwrap().unwrap(), client)
+    }
+
+    /// Reads a whole response body, releasing flow control as it goes.
+    pub(crate) async fn read_body(
+        mut body: h2::RecvStream,
+    ) -> std::result::Result<Vec<u8>, h2::Error> {
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

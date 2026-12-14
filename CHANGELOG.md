@@ -11,6 +11,7 @@
 - Responses that finish while an HTTP/2 connection shuts down reach the edge. libcfd used to drop the connection as soon as the last request finished, before its final frames were sent, so those responses were often cut off.
 - HTTP/2 passes response header values that are not valid UTF-8 (for example Latin-1 file names) to the edge unchanged. Each invalid byte used to be replaced with `U+FFFD`, so visitors received different bytes than the origin sent.
 - TCP streams over HTTP/2 keep the destination port. The request handed to the TCP handler used to carry only the host (`http://db.internal/` instead of `http://db.internal:5432/`), so handlers could not tell which port to connect to; QUIC already kept it.
+- Remote configuration pushes with a version no newer than the one already applied are ignored, as in cloudflared. Each push is handled in its own stream task, so two quick pushes could be applied out of order, leaving the older configuration in place and calling `on_remote_configuration` with it last.
 
 ## 0.4.1
 

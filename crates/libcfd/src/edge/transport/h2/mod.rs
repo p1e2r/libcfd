@@ -257,12 +257,11 @@ fn classify(headers: &http::HeaderMap) -> StreamType {
 #[cfg(all(test, feature = "quick-tunnel"))]
 pub(crate) mod test_support {
     use super::*;
-    use crate::origin::HttpOrigin;
 
-    pub(crate) fn shared(origin: impl HttpOrigin + 'static) -> Arc<H2Shared> {
+    pub(crate) fn shared(origin: Origin) -> Arc<H2Shared> {
         Arc::new(H2Shared {
             tunnel: Arc::new(Tunnel::quick(crate::tunnel::sample_quick_tunnel())),
-            origin: Arc::new(Origin::http(origin)),
+            origin: Arc::new(origin),
             registration_options: Arc::new(RegistrationOptions::default()),
             configuration_json: Arc::new(Vec::new()),
             configuration_handler: Arc::new(EdgeConfigurationHandler::new(None)),
@@ -320,9 +319,10 @@ mod tests {
         for _ in 0..32 {
             let (server, mut client) = test_support::pair().await;
             let (responder_tx, responder_rx) = std::sync::mpsc::channel();
-            let shared = test_support::shared(move |_: Request, respond: HttpResponder| {
-                responder_tx.send(respond).unwrap();
-            });
+            let shared =
+                test_support::shared(Origin::http(move |_: Request, respond: HttpResponder| {
+                    responder_tx.send(respond).unwrap();
+                }));
             let serving = tokio::spawn(serve_connection(server, shared.clone()));
             let request = http::Request::get("http://localhost/").body(()).unwrap();
             let (response, _send) = client.send_request(request, true).unwrap();

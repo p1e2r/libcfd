@@ -251,11 +251,17 @@ fn remap_status(status: http::StatusCode) -> http::StatusCode {
     }
 }
 
+/// The TCP destination, like Go's `Request.Host`: the `Host` header or the
+/// whole `:authority`, port included.
 fn request_host(parts: &http::request::Parts) -> String {
     if let Some(host) = parts.headers.get(http::header::HOST) {
         return host.to_str().unwrap_or("").to_string();
     }
-    parts.uri.host().unwrap_or("").to_string()
+    parts
+        .uri
+        .authority()
+        .map_or("", |authority| authority.as_str())
+        .to_string()
 }
 
 #[cfg(test)]
@@ -270,7 +276,9 @@ mod tests {
         use super::super::test_support;
 
         let (mut server, mut client) = test_support::pair().await;
-        let shared = test_support::shared(|_: Request, _: HttpResponder| {});
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |_: Request, _: HttpResponder| {},
+        ));
         let request = http::Request::post("http://localhost/")
             .header(INTERNAL_UPGRADE_HEADER, super::super::CONFIGURATION_UPDATE)
             .body(())
@@ -319,13 +327,15 @@ mod tests {
         use super::super::test_support;
 
         let (mut server, mut client) = test_support::pair().await;
-        let shared = test_support::shared(|_: Request, respond: HttpResponder| {
-            respond.send(Response::new(
-                http::StatusCode::OK,
-                http::HeaderMap::new(),
-                Body::from_reader(IdleBody),
-            ));
-        });
+        let shared = test_support::shared(crate::origin::Origin::http(
+            |_: Request, respond: HttpResponder| {
+                respond.send(Response::new(
+                    http::StatusCode::OK,
+                    http::HeaderMap::new(),
+                    Body::from_reader(IdleBody),
+                ));
+            },
+        ));
         let request = http::Request::get("http://localhost/events")
             .body(())
             .unwrap();
@@ -344,6 +354,49 @@ mod tests {
         assert!(
             finished.is_ok(),
             "the stream task kept waiting on the origin body after the edge reset the stream"
+        );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn tcp_stream_destination_keeps_the_port() {
+        use super::super::test_support;
+        use crate::origin::{Origin, StreamOrigin, TcpResponder};
+
+        struct Destination(std::sync::mpsc::Sender<http::Uri>);
+
+        impl StreamOrigin<TcpResponder> for Destination {
+            fn connect(&self, request: Request, respond: TcpResponder) {
+                self.0.send(request.uri).unwrap();
+                respond.fail("not connecting in this test");
+            }
+        }
+
+        let (mut server, mut client) = test_support::pair().await;
+        let (destination_tx, destination_rx) = std::sync::mpsc::channel();
+        let shared = test_support::shared(
+            Origin::http(|_: Request, _: HttpResponder| {}).with_tcp(Destination(destination_tx)),
+        );
+        // The edge's Go client carries the destination in `:authority`.
+        let request = http::Request::get("http://db.internal:5432")
+            .header(super::super::INTERNAL_TCP_SOURCE_HEADER, "tcp")
+            .body(())
+            .unwrap();
+        let (_response, _send) = client.send_request(request, false).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        let handling = handle_stream(request, respond, shared);
+        tokio::select! {
+            result = handling => result.unwrap(),
+            _ = std::future::poll_fn(|context| server.poll_closed(context)) => {}
+        }
+        assert_eq!(
+            destination_rx
+                .try_recv()
+                .unwrap()
+                .authority()
+                .unwrap()
+                .as_str(),
+            "db.internal:5432"
         );
     }
 

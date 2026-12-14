@@ -10,6 +10,7 @@
 - HTTP/2 stops streaming a response when the edge resets its stream, for example because the visitor closed the page. A response whose body was waiting for data, such as an idle event stream, used to keep its task and the origin body alive until the origin sent more data, possibly forever, and held up shutdown for the whole grace period.
 - Responses that finish while an HTTP/2 connection shuts down reach the edge. libcfd used to drop the connection as soon as the last request finished, before its final frames were sent, so those responses were often cut off.
 - HTTP/2 passes response header values that are not valid UTF-8 (for example Latin-1 file names) to the edge unchanged. Each invalid byte used to be replaced with `U+FFFD`, so visitors received different bytes than the origin sent.
+- TCP streams over HTTP/2 keep the destination port. The request handed to the TCP handler used to carry only the host (`http://db.internal/` instead of `http://db.internal:5432/`), so handlers could not tell which port to connect to; QUIC already kept it.
 
 ## 0.4.1
 

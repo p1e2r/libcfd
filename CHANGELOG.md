@@ -8,6 +8,7 @@
 - Edge discovery keeps waiting when a DNS reply for another query arrives first, as standard resolvers do. It used to give up on that reply, so the tunnel fell back to the default edge hostnames and lost the configured region.
 - HTTP/2 answers the edge's configuration pushes with cloudflared's reply, `{"lastAppliedVersion":N,"err":null}`. It used to send `latestAppliedVersion` and an empty-string `err`, so the edge could not read which configuration version the connection applied.
 - HTTP/2 stops streaming a response when the edge resets its stream, for example because the visitor closed the page. A response whose body was waiting for data, such as an idle event stream, used to keep its task and the origin body alive until the origin sent more data, possibly forever, and held up shutdown for the whole grace period.
+- Responses that finish while an HTTP/2 connection shuts down reach the edge. libcfd used to drop the connection as soon as the last request finished, before its final frames were sent, so those responses were often cut off.
 
 ## 0.4.1
 

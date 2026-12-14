@@ -25,6 +25,7 @@
 - TCP connections, including HTTP/2 edge connections, turn off Nagle's algorithm (`TCP_NODELAY`), as cloudflared's do. Small HTTP/2 frames such as response headers used to wait for the edge to acknowledge earlier data, which could add tens to hundreds of milliseconds to responses. `configure_socket` can turn it back on.
 - On Windows, edge discovery runs `netsh` without opening a console window. A GUI application without a console used to flash two console windows each time the tunnel looked up edge addresses, which it does when it starts and again while it reconnects.
 - Edge discovery reads `nameserver` lines in `/etc/resolv.conf` that have a comment or other text after the address, as the C library does. It used to skip them, so SRV discovery fell back to 1.1.1.1 and, where that was blocked, to the default edge hostnames, dropping the configured region.
+- QUIC (quinn): the lock file moves quinn-proto to 0.11.19 and quinn-udp to 0.5.16, which fix published advisories. With the old versions a forged Retry packet answering the first handshake packet could make the client abort while allocating memory (RUSTSEC-2026-0524), an oversized UDP datagram could keep the receive task spinning on macOS (RUSTSEC-2026-0538), and a peer could open more streams or queue more frames than its limits allow (RUSTSEC-2026-0523, -0339, -0341, -0342). Applications have their own lock files and need `cargo update -p quinn-proto -p quinn-udp` too.
 
 ## 0.4.1
 

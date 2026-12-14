@@ -34,6 +34,7 @@
 - `create_quick_tunnel` rejects a response whose `hostname` is not a DNS name (with or without a leading `https://`). It used to accept any text, including line breaks, slashes or an `@`, and `QuickTunnel::url` passed it on as the tunnel's public URL.
 - Draining the unread part of a request body after the response now stops after 5 seconds in total, over both QUIC and HTTP/2. The time limit used to apply to each read, so a body that kept arriving a byte at a time held the request's task and stream for hours.
 - QUIC requests whose method is not a valid HTTP method are rejected, as cloudflared rejects them. They used to be handed to the HTTP handler as `GET` requests.
+- An HTTP/2 request whose `Cf-Cloudflared-Proxy-Src` header is empty is handled as an HTTP request, as in cloudflared. It used to be handed to the TCP handler.
 
 ## 0.4.1
 

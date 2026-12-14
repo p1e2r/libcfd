@@ -276,7 +276,13 @@ fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
     let mut headers = http::HeaderMap::new();
     for (key, value) in &connect.metadata {
         if key == HTTP_METHOD_KEY {
-            method = http::Method::from_bytes(value.as_bytes()).unwrap_or(http::Method::GET);
+            // Like Go's `http.NewRequest`, an empty method means GET and an invalid one fails the request.
+            method = if value.is_empty() {
+                http::Method::GET
+            } else {
+                http::Method::from_bytes(value.as_bytes())
+                    .map_err(|_| Error::quic(format!("invalid request method {value:?}")))?
+            };
         } else if key == HTTP_HOST_KEY
             && let Ok(header_value) = http::HeaderValue::from_str(value)
         {
@@ -371,6 +377,17 @@ mod tests {
         assert_eq!(request.uri, "http://example.com/path");
         assert_eq!(request.headers[http::header::HOST], "example.com");
         assert_eq!(request.headers["content-type"], "text/plain");
+    }
+
+    #[test]
+    fn build_request_rejects_an_invalid_method() {
+        let mut connect = http_request();
+        connect.metadata[0].1 = "GET /other".into();
+        assert!(build_request(&connect, Body::empty()).is_err());
+
+        connect.metadata[0].1 = String::new();
+        let request = build_request(&connect, Body::empty()).unwrap();
+        assert_eq!(request.method, http::Method::GET);
     }
 
     #[tokio::test]

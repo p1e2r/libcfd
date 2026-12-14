@@ -26,8 +26,8 @@ pub(crate) struct Inner {
     pub(crate) connection: quiche::Connection,
     pub(crate) read_wakers: HashMap<u64, Waker>,
     pub(crate) write_wakers: HashMap<u64, Waker>,
-    /// Streams already handed to the serve loop; the control stream (id 0)
-    /// is served by the RPC client, not the request path.
+    /// Streams handed to the serve loop and still held; the control stream
+    /// (id 0) is served by the RPC client, not the request path.
     pub(crate) accepted: HashSet<u64>,
     pub(crate) established: bool,
     pub(crate) closed: bool,
@@ -178,12 +178,6 @@ impl QuicConnection {
                 return Ok(None);
             }
         }
-    }
-
-    /// Frees a stream from the accepted set once its serve task completes, so
-    /// the set stays bounded over the connection's lifetime.
-    pub(crate) fn release(&self, identifier: u64) {
-        self.inner.lock().unwrap().accepted.remove(&identifier);
     }
 
     /// The reason the connection closed, if it has.

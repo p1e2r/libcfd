@@ -23,12 +23,47 @@ use super::Inner;
 
 #[derive(Clone)]
 pub(crate) struct QuicStream {
+    shared: Arc<Shared>,
+}
+
+/// State shared by every handle to one stream. Dropping the last handle
+/// releases the stream the way quinn does when its halves drop.
+struct Shared {
     inner: Arc<Mutex<Inner>>,
     notify: Arc<Notify>,
     stream_identifier: u64,
     // EOF belongs to the stream, not one clone: request-body and drain
     // handles may observe the same receive side in succession.
-    read_eof: Arc<AtomicBool>,
+    read_eof: AtomicBool,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.read_wakers.remove(&self.stream_identifier);
+        guard.write_wakers.remove(&self.stream_identifier);
+        // The control stream (id 0) is never handed to the serve loop.
+        if self.stream_identifier != 0 {
+            guard.accepted.remove(&self.stream_identifier);
+        }
+        if !guard.closed {
+            // Stop the peer sending what nobody will read, and end the write
+            // side so the peer is not left waiting; both are no-ops for a
+            // stream already finished, reset or collected.
+            if !self.read_eof.load(Ordering::Relaxed) {
+                let _ = guard.connection.stream_shutdown(
+                    self.stream_identifier,
+                    quiche::Shutdown::Read,
+                    0,
+                );
+            }
+            let _ = guard
+                .connection
+                .stream_send(self.stream_identifier, &[], true);
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
 }
 
 impl QuicStream {
@@ -38,41 +73,43 @@ impl QuicStream {
         stream_identifier: u64,
     ) -> Self {
         Self {
-            inner,
-            notify,
-            stream_identifier,
-            read_eof: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(Shared {
+                inner,
+                notify,
+                stream_identifier,
+                read_eof: AtomicBool::new(false),
+            }),
         }
     }
 
     /// The QUIC stream identifier, for diagnostics.
     pub(crate) fn id(&self) -> u64 {
-        self.stream_identifier
+        self.shared.stream_identifier
     }
 
     /// Sends a FIN for the write side.
     pub(crate) fn finish(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.shared.inner.lock().unwrap();
         if !guard.closed {
             let _ = guard
                 .connection
-                .stream_send(self.stream_identifier, &[], true);
+                .stream_send(self.shared.stream_identifier, &[], true);
         }
         drop(guard);
-        self.notify.notify_waiters();
+        self.shared.notify.notify_waiters();
     }
 
     /// Resets the write side (the edge sees a stream reset instead of EOF).
     pub(crate) fn cancel_write(&self) {
         let waker = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.shared.inner.lock().unwrap();
             if !guard.closed {
                 let _ = guard.connection.stream_shutdown(
-                    self.stream_identifier,
+                    self.shared.stream_identifier,
                     quiche::Shutdown::Write,
                     0,
                 );
-                guard.write_wakers.remove(&self.stream_identifier)
+                guard.write_wakers.remove(&self.shared.stream_identifier)
             } else {
                 None
             }
@@ -80,20 +117,21 @@ impl QuicStream {
         if let Some(waker) = waker {
             waker.wake();
         }
-        self.notify.notify_waiters();
+        self.shared.notify.notify_waiters();
     }
 
     /// Stops reading, releasing the flow-control window for abandoned data.
     pub(crate) fn stop_read(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.shared.inner.lock().unwrap();
         if !guard.closed {
-            let _ =
-                guard
-                    .connection
-                    .stream_shutdown(self.stream_identifier, quiche::Shutdown::Read, 0);
+            let _ = guard.connection.stream_shutdown(
+                self.shared.stream_identifier,
+                quiche::Shutdown::Read,
+                0,
+            );
         }
         drop(guard);
-        self.notify.notify_waiters();
+        self.shared.notify.notify_waiters();
     }
 }
 
@@ -117,26 +155,29 @@ impl AsyncRead for QuicStream {
         buffer: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut guard = this.inner.lock().unwrap();
+        let mut guard = this.shared.inner.lock().unwrap();
         if guard.closed {
             return Poll::Ready(Err(closed_error()));
         }
-        if this.read_eof.load(Ordering::Relaxed) {
+        if this.shared.read_eof.load(Ordering::Relaxed) {
             return Poll::Ready(Ok(0));
         }
-        match guard.connection.stream_recv(this.stream_identifier, buffer) {
+        match guard
+            .connection
+            .stream_recv(this.shared.stream_identifier, buffer)
+        {
             Ok((0, true)) => {
-                this.read_eof.store(true, Ordering::Relaxed);
+                this.shared.read_eof.store(true, Ordering::Relaxed);
                 drop(guard);
-                this.notify.notify_waiters();
+                this.shared.notify.notify_waiters();
                 return Poll::Ready(Ok(0));
             }
             Ok((bytes_read, finished)) => {
                 if finished {
-                    this.read_eof.store(true, Ordering::Relaxed);
+                    this.shared.read_eof.store(true, Ordering::Relaxed);
                 }
                 drop(guard);
-                this.notify.notify_waiters();
+                this.shared.notify.notify_waiters();
                 return Poll::Ready(Ok(bytes_read));
             }
             Err(quiche::Error::Done) | Err(quiche::Error::InvalidStreamState(_)) => {}
@@ -144,7 +185,7 @@ impl AsyncRead for QuicStream {
         }
         guard
             .read_wakers
-            .insert(this.stream_identifier, context.waker().clone());
+            .insert(this.shared.stream_identifier, context.waker().clone());
         drop(guard);
         Poll::Pending
     }
@@ -158,17 +199,17 @@ impl AsyncWrite for QuicStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         {
-            let mut guard = this.inner.lock().unwrap();
+            let mut guard = this.shared.inner.lock().unwrap();
             if guard.closed {
                 return Poll::Ready(Err(closed_error()));
             }
             match guard
                 .connection
-                .stream_send(this.stream_identifier, buffer, false)
+                .stream_send(this.shared.stream_identifier, buffer, false)
             {
                 Ok(bytes_written) => {
                     drop(guard);
-                    this.notify.notify_waiters();
+                    this.shared.notify.notify_waiters();
                     return Poll::Ready(Ok(bytes_written));
                 }
                 Err(quiche::Error::Done) => {}
@@ -183,10 +224,10 @@ impl AsyncWrite for QuicStream {
             // Calling stream_writable registers this stream so quiche's writable() iterator will yield it.
             let _ = guard
                 .connection
-                .stream_writable(this.stream_identifier, buffer.len());
+                .stream_writable(this.shared.stream_identifier, buffer.len());
             guard
                 .write_wakers
-                .insert(this.stream_identifier, context.waker().clone());
+                .insert(this.shared.stream_identifier, context.waker().clone());
             drop(guard);
             Poll::Pending
         }

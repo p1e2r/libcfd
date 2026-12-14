@@ -25,8 +25,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Accepts incoming streams and dispatches each new data stream to a
 /// per-request task. The control stream (id 0) is never yielded by
-/// `accept_stream`. Completed streams are removed from the active set so it
-/// stays bounded. Once `stop_accepting` fires, in-flight streams get the
+/// `accept_stream`. A stream is released once its last handle drops. Once `stop_accepting` fires, in-flight streams get the
 /// grace period to finish.
 pub(crate) async fn serve_requests(
     connection: Arc<QuicConnection>,
@@ -54,19 +53,11 @@ pub(crate) async fn serve_requests(
             accepted = connection.accept_stream() => {
                 match accepted {
                     Ok(Some(stream)) => {
-                        let stream_id = stream.id();
                         let origin = origin.clone();
                         let configuration_handler = configuration_handler.clone();
-                        let connection = connection.clone();
                         tasks.spawn(async move {
-                            let result = serve_stream(
-                                origin.as_ref(),
-                                configuration_handler.as_ref(),
-                                stream,
-                            )
-                            .await;
-                            connection.release(stream_id);
-                            result
+                            serve_stream(origin.as_ref(), configuration_handler.as_ref(), stream)
+                                .await
                         });
                     }
                     Ok(None) => {

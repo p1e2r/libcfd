@@ -46,6 +46,9 @@ fn handshake_in_memory(
         .set_application_protos(&[EDGE_ALPN])
         .unwrap();
     client_configuration.set_initial_rtt(Duration::from_millis(1));
+    client_configuration.set_initial_max_data(CONNECTION_RECEIVE_WINDOW);
+    client_configuration.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
+    client_configuration.set_initial_max_streams_bidi(MAXIMUM_INCOMING_STREAMS);
 
     let mut client = quiche::connect(
         Some("localhost"),
@@ -155,4 +158,145 @@ async fn quiche_close_and_wait_emits_connection_close_before_stopping_driver() {
         tokio::time::timeout(Duration::from_secs(1), receive_close),
     );
     received.expect("peer must decode CONNECTION_CLOSE before the driver stops");
+}
+
+/// A client `QuicConnection` driven over a real UDP socket, and the in-memory
+/// server end that the test drives by hand.
+async fn driven_pair() -> (QuicConnection, quiche::Connection, UdpSocket) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let peer = peer_socket.local_addr().unwrap();
+    socket.connect(peer).await.unwrap();
+    let (client, server) = handshake_in_memory(local, peer);
+    let inner = Arc::new(Mutex::new(Inner {
+        connection: client,
+        read_wakers: HashMap::new(),
+        write_wakers: HashMap::new(),
+        accepted: HashSet::from([0]),
+        established: true,
+        closed: false,
+        timed_out: false,
+        close_reason: None,
+    }));
+    let notify = Arc::new(Notify::new());
+    let (sequence_tx, _) = watch::channel(0);
+    let driver = crate::edge::OwnedTask::spawn(drive(
+        socket,
+        inner.clone(),
+        notify.clone(),
+        sequence_tx.clone(),
+    ));
+    let connection = QuicConnection {
+        inner,
+        notify,
+        sequence_tx,
+        driver,
+    };
+    (connection, server, peer_socket)
+}
+
+/// Flushes the server's packets and feeds it whatever the client sends back
+/// within a short wait.
+async fn exchange(server: &mut quiche::Connection, peer_socket: &UdpSocket) {
+    let mut packet = [0u8; 65535];
+    while let Ok((length, send_information)) = server.send(&mut packet) {
+        peer_socket
+            .send_to(&packet[..length], send_information.to)
+            .await
+            .unwrap();
+    }
+    let to = peer_socket.local_addr().unwrap();
+    while let Ok(Ok((length, from))) = tokio::time::timeout(
+        Duration::from_millis(10),
+        peer_socket.recv_from(&mut packet),
+    )
+    .await
+    {
+        let _ = server.recv(&mut packet[..length], quiche::RecvInfo { from, to });
+    }
+}
+
+/// Accepts the stream the server opened, reading the first two bytes the way
+/// the serve loop reads a signature.
+async fn accept_and_read(
+    connection: &QuicConnection,
+    server: &mut quiche::Connection,
+    peer_socket: &UdpSocket,
+) -> QuicStream {
+    use futures_util::io::AsyncReadExt;
+    let accept = async {
+        let mut stream = connection.accept_stream().await.unwrap().unwrap();
+        let mut prefix = [0u8; 2];
+        stream.read_exact(&mut prefix).await.unwrap();
+        stream
+    };
+    tokio::pin!(accept);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                stream = &mut accept => return stream,
+                () = exchange(server, peer_socket) => {}
+            }
+        }
+    })
+    .await
+    .expect("client must accept the server's stream")
+}
+
+#[tokio::test]
+async fn quiche_dropped_stream_is_finished_and_stopped() {
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    // Server-initiated bidirectional stream: a request the client abandons.
+    server.stream_send(1, b"unread request", false).unwrap();
+    let stream = accept_and_read(&connection, &mut server, &peer_socket).await;
+    assert_eq!(stream.id(), 1);
+    drop(stream);
+
+    let mut buffer = [0u8; 64];
+    let (mut finished, mut stopped) = (false, false);
+    let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+        while !(finished && stopped) {
+            exchange(&mut server, &peer_socket).await;
+            if matches!(server.stream_recv(1, &mut buffer), Ok((0, true))) {
+                finished = true;
+            }
+            // STOP_SENDING makes the stream unwritable (or, once the FIN was
+            // read, completes it and quiche collects it).
+            if server.stream_writable(1, 1).is_err() {
+                stopped = true;
+            }
+        }
+    })
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "edge must see the abandoned stream end (finished: {finished}, stopped: {stopped})"
+    );
+}
+
+#[tokio::test]
+async fn quiche_released_stream_is_not_accepted_again() {
+    let (connection, mut server, peer_socket) = driven_pair().await;
+    server.stream_send(1, b"unread request", false).unwrap();
+    let stream = accept_and_read(&connection, &mut server, &peer_socket).await;
+    drop(stream);
+
+    // More bytes (and the FIN) for the abandoned stream arrive afterwards.
+    let _ = server.stream_send(1, b" with a body", true);
+    let accepted_again = tokio::time::timeout(Duration::from_millis(500), async {
+        let accept = connection.accept_stream();
+        tokio::pin!(accept);
+        loop {
+            tokio::select! {
+                accepted = &mut accept => return accepted.unwrap().map(|stream| stream.id()),
+                () = exchange(&mut server, &peer_socket) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        accepted_again.is_err(),
+        "a finished stream must not be accepted again, got {accepted_again:?}"
+    );
 }

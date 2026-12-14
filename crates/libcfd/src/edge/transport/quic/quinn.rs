@@ -130,10 +130,6 @@ impl QuicConnection {
     pub(crate) fn close(&self) {
         self.connection.close(VarInt::from_u32(0), b"");
     }
-
-    /// Frees a stream once its serve task completes. quinn hands each stream
-    /// out exactly once, so this is a no-op.
-    pub(crate) fn release(&self, _identifier: u64) {}
 }
 
 fn accept_outcome<T>(result: std::result::Result<T, quinn::ConnectionError>) -> Result<Option<T>> {

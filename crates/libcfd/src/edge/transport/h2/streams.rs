@@ -279,8 +279,6 @@ fn request_host(parts: &http::request::Parts) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[cfg(feature = "quick-tunnel")]
@@ -321,23 +319,23 @@ mod tests {
         );
     }
 
-    /// A response body that never produces data, like an idle event stream.
-    struct IdleBody;
-
-    impl futures_io::AsyncRead for IdleBody {
-        fn poll_read(
-            self: std::pin::Pin<&mut Self>,
-            _context: &mut std::task::Context<'_>,
-            _buffer: &mut [u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Pending
-        }
-    }
-
     #[cfg(feature = "quick-tunnel")]
     #[tokio::test]
     async fn http_stream_ends_when_edge_resets_during_idle_response_body() {
         use super::super::test_support;
+
+        /// A response body that never produces data, like an idle event stream.
+        struct IdleBody;
+
+        impl futures_io::AsyncRead for IdleBody {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _context: &mut std::task::Context<'_>,
+                _buffer: &mut [u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+        }
 
         let (mut server, mut client) = test_support::pair().await;
         let shared = test_support::shared(crate::origin::Origin::http(
@@ -362,7 +360,7 @@ mod tests {
         // The client goes away: dropping its handles resets the stream.
         drop(response);
         drop(send);
-        let finished = tokio::time::timeout(Duration::from_secs(2), handling).await;
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(2), handling).await;
         driver.abort();
         assert!(
             finished.is_ok(),

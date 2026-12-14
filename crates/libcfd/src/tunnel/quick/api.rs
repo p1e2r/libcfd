@@ -91,7 +91,12 @@ pub(crate) async fn post_empty(
         read_response(stream).await
     })
     .await
-    .map_err(|_| Error::quick_tunnel_api("quick tunnel api request timed out"))??;
+    .map_err(|_| {
+        Error::quick_tunnel_request(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "quick tunnel api request timed out",
+        ))
+    })??;
 
     parse_http_response(&buffer)
 }
@@ -254,7 +259,37 @@ mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    use super::{connect_any, parse_http_response, read_response};
+    use super::{connect_any, parse_http_response, post_empty, read_response};
+    use crate::error::Error;
+    use crate::tunnel::Error as TunnelError;
+
+    #[tokio::test]
+    async fn timeout_is_reported_as_a_failed_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Accept the connection and never answer the TLS handshake.
+        let _server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+
+        let error = post_empty(
+            &format!("https://{address}/tunnel"),
+            &[],
+            std::time::Duration::from_millis(200),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        match error {
+            Error::Tunnel(TunnelError::QuickTunnelRequest(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected a timed-out request, got {other:?}"),
+        }
+    }
 
     /// Yields `data`, then fails the way rustls does when the peer closes
     /// the TCP connection without a TLS `close_notify`.

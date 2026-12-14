@@ -19,6 +19,7 @@
 - QUIC: a response that is cut short (its task aborted when the shutdown grace period runs out, or a panic in the origin's body) now resets the stream. It used to end with a normal FIN, so the edge could pass a truncated response to the client as complete. Request streams libcfd rejects before answering are reset too, as cloudflared does.
 - `create_quick_tunnel` tries every address the API host resolves to, in order, until one accepts. It used to try only the first, so on a machine with an IPv6 address but no working IPv6 route the request failed even though IPv4 worked.
 - `create_quick_tunnel` accepts a complete response from a server that closes the connection without a TLS `close_notify`. It used to throw the response away and fail with an unexpected-EOF error. A body shorter than its `Content-Length` or chunked framing is still rejected.
+- A `create_quick_tunnel` request that runs past `http_timeout` fails with `QuickTunnelRequest` carrying an `io::ErrorKind::TimedOut` error, like other failed requests. It used to be reported as `QuickTunnelApi`, the error for a service that rejected the request.
 
 ## 0.4.1
 

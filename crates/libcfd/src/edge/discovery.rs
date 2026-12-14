@@ -164,6 +164,18 @@ fn parse_netsh_dns(contents: &str) -> Vec<SocketAddr> {
     addresses
 }
 
+/// A `netsh` command that opens no console window. Without the flag, a GUI
+/// application that has no console flashes a new console window each time
+/// discovery runs.
+#[cfg(target_os = "windows")]
+fn netsh_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new("netsh");
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 async fn resolver_address() -> Vec<SocketAddr> {
     let mut candidates = Vec::new();
     if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
@@ -185,7 +197,7 @@ async fn resolver_address() -> Vec<SocketAddr> {
         && let Ok(addresses) = tokio::task::spawn_blocking(|| {
             let mut found = Vec::new();
             for family in ["ip", "ipv6"] {
-                if let Ok(output) = std::process::Command::new("netsh")
+                if let Ok(output) = netsh_command()
                     .args(["interface", family, "show", "dnsservers"])
                     .output()
                     && output.status.success()

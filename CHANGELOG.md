@@ -24,6 +24,7 @@
 - When one side of a WebSocket or TCP stream fails, for example because the client disconnected abruptly, the other side is closed too. It used to be left open, so an origin waiting for the client kept the stream and its task alive until the origin gave up on its own, which an idle WebSocket server may never do.
 - TCP connections, including HTTP/2 edge connections, turn off Nagle's algorithm (`TCP_NODELAY`), as cloudflared's do. Small HTTP/2 frames such as response headers used to wait for the edge to acknowledge earlier data, which could add tens to hundreds of milliseconds to responses. `configure_socket` can turn it back on.
 - On Windows, edge discovery runs `netsh` without opening a console window. A GUI application without a console used to flash two console windows each time the tunnel looked up edge addresses, which it does when it starts and again while it reconnects.
+- Edge discovery reads `nameserver` lines in `/etc/resolv.conf` that have a comment or other text after the address, as the C library does. It used to skip them, so SRV discovery fell back to 1.1.1.1 and, where that was blocked, to the default edge hostnames, dropping the configured region.
 
 ## 0.4.1
 

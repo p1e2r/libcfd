@@ -116,7 +116,15 @@ fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
     for line in contents.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("nameserver") {
-            let host = rest.trim();
+            // Like the C library, take only the address: it ends at
+            // whitespace or at a `#` or `;` comment.
+            let host = rest
+                .trim_start()
+                .split(|character: char| {
+                    character.is_whitespace() || character == '#' || character == ';'
+                })
+                .next()
+                .unwrap_or("");
             if let Ok(ip) = host.parse::<IpAddr>() {
                 addresses.push(SocketAddr::new(ip, 53));
             }
@@ -587,6 +595,19 @@ mod tests {
         let bytes = dns_header(TEST_DNS_ID, NXDOMAIN_RESPONSE_FLAGS, 1, 0);
         let error = parse_srv_response(&bytes, TEST_DNS_ID).unwrap_err();
         assert!(error.to_string().contains("rcode 3"));
+    }
+
+    #[test]
+    fn resolv_conf_parser_ignores_text_after_the_address() {
+        let resolv = "nameserver 10.0.0.1 # office\nnameserver 10.0.0.2;backup\nnameserver\t10.0.0.3\textra\n";
+        assert_eq!(
+            parse_resolv_conf(resolv),
+            vec![
+                "10.0.0.1:53".parse().unwrap(),
+                "10.0.0.2:53".parse().unwrap(),
+                "10.0.0.3:53".parse().unwrap(),
+            ]
+        );
     }
 
     #[test]

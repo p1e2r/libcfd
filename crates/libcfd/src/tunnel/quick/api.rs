@@ -4,6 +4,7 @@
 //! HTTP client stack. Only used for `POST https://<api>/tunnel`.
 
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use http::header::HeaderName;
@@ -62,15 +63,17 @@ pub(crate) async fn post_empty(
     request.push_str("\r\n");
 
     let buffer = tokio::time::timeout(timeout, async {
-        let address = tokio::net::lookup_host((host, port))
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(Error::quick_tunnel_request)?
-            .next()
-            .ok_or_else(|| {
-                Error::quick_tunnel_response(format!("could not resolve {host}:{port}"))
-            })?;
+            .collect();
+        if addresses.is_empty() {
+            return Err(Error::quick_tunnel_response(format!(
+                "could not resolve {host}:{port}"
+            )));
+        }
 
-        let tcp = socket::connect_tcp(address, SocketPurpose::QuickTunnelApi, configure_socket)
+        let tcp = connect_any(&addresses, configure_socket)
             .await
             .map_err(Error::quick_tunnel_request)?;
 
@@ -102,6 +105,26 @@ pub(crate) async fn post_empty(
     .map_err(|_| Error::quick_tunnel_api("quick tunnel api request timed out"))??;
 
     parse_http_response(&buffer)
+}
+
+/// Connects to the first address that accepts, in resolver order, as Go's
+/// dialer does. A host with an IPv6 address but no IPv6 route still reaches
+/// the API over IPv4.
+async fn connect_any(
+    addresses: &[SocketAddr],
+    configure_socket: Option<&ConfigureSocket>,
+) -> io::Result<tokio::net::TcpStream> {
+    let mut last_error = None;
+    for &address in addresses {
+        match socket::connect_tcp(address, SocketPurpose::QuickTunnelApi, configure_socket).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(error) => {
+                tracing::debug!(%address, "quick tunnel API connect failed: {error}");
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("no addresses to connect to")))
 }
 
 fn root_store() -> rustls::RootCertStore {
@@ -215,7 +238,22 @@ fn find_crlf(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_http_response;
+    use super::{connect_any, parse_http_response};
+
+    #[tokio::test]
+    async fn connect_falls_back_to_the_next_resolved_address() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = closed.local_addr().unwrap();
+        drop(closed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+
+        let stream = connect_any(&[unreachable, reachable], None)
+            .await
+            .expect("the second address accepts");
+
+        assert_eq!(stream.peer_addr().unwrap(), reachable);
+    }
 
     #[test]
     fn http_response_parses_content_length_body() {

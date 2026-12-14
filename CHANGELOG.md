@@ -17,6 +17,7 @@
 - quiche: dropping a connection (a failed or timed-out registration, or a cancelled run) sends the edge a CONNECTION_CLOSE, as quinn does. The edge used to keep routing requests to the dead connection until its idle timeout.
 - QUIC: an RPC stream the edge opens (to push configuration or ask about UDP sessions) is closed after 5 seconds, as cloudflared does. A stream the edge left open used to hold a task and one of the connection's incoming-stream slots until the connection ended.
 - QUIC: a response that is cut short (its task aborted when the shutdown grace period runs out, or a panic in the origin's body) now resets the stream. It used to end with a normal FIN, so the edge could pass a truncated response to the client as complete. Request streams libcfd rejects before answering are reset too, as cloudflared does.
+- `create_quick_tunnel` tries every address the API host resolves to, in order, until one accepts. It used to try only the first, so on a machine with an IPv6 address but no working IPv6 route the request failed even though IPv4 worked.
 
 ## 0.4.1
 

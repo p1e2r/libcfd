@@ -43,6 +43,7 @@ async fn handle_h2_http(
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
+    insert_host_header(&mut headers, &parts.uri);
     let (reader, unread_body) = ReceiveStreamReader::with_unread_return(body);
     let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
     let (responder, receiver) = HttpResponder::channel();
@@ -66,6 +67,7 @@ async fn handle_h2_websocket(
     let (parts, body) = request.into_parts();
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
+    insert_host_header(&mut headers, &parts.uri);
     let request = Request::new(parts.method, parts.uri, headers, Body::empty());
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
@@ -251,6 +253,17 @@ fn remap_status(status: http::StatusCode) -> http::StatusCode {
     }
 }
 
+/// Sets `Host` from `:authority`, where the edge's HTTP/2 client puts it, so
+/// handlers see the same header as over QUIC.
+fn insert_host_header(headers: &mut http::HeaderMap, uri: &http::Uri) {
+    if !headers.contains_key(http::header::HOST)
+        && let Some(authority) = uri.authority()
+        && let Ok(host) = http::HeaderValue::from_str(authority.as_str())
+    {
+        headers.insert(http::header::HOST, host);
+    }
+}
+
 /// The TCP destination, like Go's `Request.Host`: the `Host` header or the
 /// whole `:authority`, port included.
 fn request_host(parts: &http::request::Parts) -> String {
@@ -397,6 +410,41 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "db.internal:5432"
+        );
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn http_request_carries_the_host_header() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let (host_tx, host_rx) = std::sync::mpsc::channel();
+        let shared = test_support::shared(crate::origin::Origin::http(
+            move |request: Request, respond: HttpResponder| {
+                host_tx
+                    .send(request.headers.get(http::header::HOST).cloned())
+                    .unwrap();
+                respond.fail("not answering in this test");
+            },
+        ));
+        // The edge's Go client carries the host in `:authority`, not a Host header.
+        let request = http::Request::get("http://app.example.com/path")
+            .body(())
+            .unwrap();
+        let (_response, _send) = client.send_request(request, true).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        tokio::select! {
+            result = handle_stream(request, respond, shared) => result.unwrap(),
+            _ = std::future::poll_fn(|context| server.poll_closed(context)) => {}
+        }
+        assert_eq!(
+            host_rx
+                .try_recv()
+                .unwrap()
+                .as_ref()
+                .map(|host| host.to_str().unwrap()),
+            Some("app.example.com")
         );
     }
 

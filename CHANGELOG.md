@@ -12,6 +12,7 @@
 - HTTP/2 passes response header values that are not valid UTF-8 (for example Latin-1 file names) to the edge unchanged. Each invalid byte used to be replaced with `U+FFFD`, so visitors received different bytes than the origin sent.
 - TCP streams over HTTP/2 keep the destination port. The request handed to the TCP handler used to carry only the host (`http://db.internal/` instead of `http://db.internal:5432/`), so handlers could not tell which port to connect to; QUIC already kept it.
 - Remote configuration pushes with a version no newer than the one already applied are ignored, as in cloudflared. Each push is handled in its own stream task, so two quick pushes could be applied out of order, leaving the older configuration in place and calling `on_remote_configuration` with it last.
+- HTTP and WebSocket requests over HTTP/2 carry a `Host` header, as they do over QUIC. The edge sends the host only as the HTTP/2 `:authority`, so handlers that route by `Host` found none after a fallback to HTTP/2.
 
 ## 0.4.1
 

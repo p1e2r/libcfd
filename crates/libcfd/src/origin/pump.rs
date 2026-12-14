@@ -36,7 +36,8 @@ enum Direction {
 }
 
 /// Copies `source` into `destination` and closes `destination` when
-/// `source` ends. Stops without closing on a read or write error.
+/// `source` ends or either side fails, as cloudflared does, so the peer
+/// behind `destination` sees the end instead of waiting forever.
 async fn copy_until_end<R, W>(source: &mut R, destination: &mut W, direction: Direction)
 where
     R: AsyncRead + Unpin + ?Sized,
@@ -45,22 +46,20 @@ where
     let mut buffer = vec![0u8; 8192].into_boxed_slice();
     loop {
         match source.read(&mut buffer).await {
-            Ok(0) => {
-                let _ = destination.close().await;
-                return;
-            }
+            Ok(0) => break,
             Ok(bytes_read) => {
                 if let Err(error) = destination.write_all(&buffer[..bytes_read]).await {
                     tracing::debug!(?direction, "pump write failed: {error}");
-                    return;
+                    break;
                 }
             }
             Err(error) => {
                 tracing::debug!(?direction, "pump read failed: {error}");
-                return;
+                break;
             }
         }
     }
+    let _ = destination.close().await;
 }
 
 /// Computes the RFC 6455 `Sec-WebSocket-Accept` value for a challenge key.
@@ -126,5 +125,67 @@ mod tests {
         .expect("pump stalled");
         assert_eq!(received, banner);
         assert_eq!(received_request, banner);
+    }
+
+    /// A read half whose stream was reset, as when the edge or the origin
+    /// drops a connection abruptly.
+    struct ResetReader;
+
+    impl AsyncRead for ResetReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            _buffer: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_reset_ends_the_origin_stream() {
+        let (origin_side, mut origin_application) = tokio::io::duplex(64);
+        // The origin waits for the client to finish before it closes.
+        let origin = tokio::spawn(async move {
+            let mut request = Vec::new();
+            origin_application.read_to_end(&mut request).await.unwrap();
+            origin_application.shutdown().await.unwrap();
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pump(
+                Stream::from_io(origin_side.compat()),
+                ResetReader,
+                futures_util::io::sink(),
+            ),
+        )
+        .await
+        .expect("pump kept the origin open after the edge reset the stream");
+        origin.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn origin_read_failure_ends_the_edge_stream() {
+        let (edge_peer, edge_side) = tokio::io::duplex(64);
+        let (edge_side_read, edge_side_write) = tokio::io::split(edge_side);
+        // The edge client waits for the response to end before it closes.
+        let client = tokio::spawn(async move {
+            let (mut read, mut write) = tokio::io::split(edge_peer);
+            let mut response = Vec::new();
+            read.read_to_end(&mut response).await.unwrap();
+            write.shutdown().await.unwrap();
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pump(
+                Stream::new(ResetReader, futures_util::io::sink()),
+                edge_side_read.compat(),
+                edge_side_write.compat_write(),
+            ),
+        )
+        .await
+        .expect("pump kept the edge stream open after the origin failed");
+        client.await.unwrap();
     }
 }

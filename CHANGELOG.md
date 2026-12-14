@@ -21,6 +21,7 @@
 - `create_quick_tunnel` accepts a complete response from a server that closes the connection without a TLS `close_notify`. It used to throw the response away and fail with an unexpected-EOF error. A body shorter than its `Content-Length` or chunked framing is still rejected.
 - A `create_quick_tunnel` request that runs past `http_timeout` fails with `QuickTunnelRequest` carrying an `io::ErrorKind::TimedOut` error, like other failed requests. It used to be reported as `QuickTunnelApi`, the error for a service that rejected the request.
 - An HTTP error status from the quick tunnel API is returned as the new `tunnel::Error::QuickTunnelStatus`, which carries the status code, so callers can tell a 429 rate limit from other failures without matching on the message. It used to be folded into the `QuickTunnelApi` message.
+- When one side of a WebSocket or TCP stream fails, for example because the client disconnected abruptly, the other side is closed too. It used to be left open, so an origin waiting for the client kept the stream and its task alive until the origin gave up on its own, which an idle WebSocket server may never do.
 
 ## 0.4.1
 

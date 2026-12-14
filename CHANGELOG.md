@@ -32,6 +32,7 @@
 - HTTP/2: when an origin handler fails, or no handler exists for a WebSocket or TCP request, libcfd answers with a bodyless 502 marked as coming from cloudflared, as cloudflared does, so the edge shows its own error page. It used to send the failure message as the body of a response marked as coming from the origin, so visitors could read internal details such as upstream addresses or error text; over QUIC the message already travelled in the protocol's error field, not as a body. The message is now logged at debug level.
 - Error messages built from a quick tunnel API response (the body of an HTTP error status, or the service's own error message) keep at most 512 characters and escape control characters. They used to carry the whole body, up to 1 MiB, with raw line breaks and terminal escape sequences, so a hostile or misconfigured service could flood logs or forge log lines through them.
 - `create_quick_tunnel` rejects a response whose `hostname` is not a DNS name (with or without a leading `https://`). It used to accept any text, including line breaks, slashes or an `@`, and `QuickTunnel::url` passed it on as the tunnel's public URL.
+- Draining the unread part of a request body after the response now stops after 5 seconds in total, over both QUIC and HTTP/2. The time limit used to apply to each read, so a body that kept arriving a byte at a time held the request's task and stream for hours.
 
 ## 0.4.1
 

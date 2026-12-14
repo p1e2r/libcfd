@@ -88,18 +88,7 @@ pub(crate) async fn post_empty(
             .map_err(Error::quick_tunnel_request)?;
         stream.flush().await.map_err(Error::quick_tunnel_request)?;
 
-        let mut buffer = Vec::new();
-        let mut limited = stream.take((MAXIMUM_RESPONSE_BYTES + 1) as u64);
-        limited
-            .read_to_end(&mut buffer)
-            .await
-            .map_err(Error::quick_tunnel_request)?;
-        if buffer.len() > MAXIMUM_RESPONSE_BYTES {
-            return Err(Error::quick_tunnel_response(
-                "response exceeded 1 MiB limit",
-            ));
-        }
-        Ok(buffer)
+        read_response(stream).await
     })
     .await
     .map_err(|_| Error::quick_tunnel_api("quick tunnel api request timed out"))??;
@@ -125,6 +114,30 @@ async fn connect_any(
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::other("no addresses to connect to")))
+}
+
+/// Reads the response until the server closes the connection.
+///
+/// Many servers close without a TLS `close_notify`, which rustls reports as
+/// `UnexpectedEof`. That ends the response like a clean close; the parser
+/// still rejects a body shorter than its framing says.
+async fn read_response<S>(stream: S) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer = Vec::new();
+    let mut limited = stream.take((MAXIMUM_RESPONSE_BYTES + 1) as u64);
+    match limited.read_to_end(&mut buffer).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+        Err(error) => return Err(Error::quick_tunnel_request(error)),
+    }
+    if buffer.len() > MAXIMUM_RESPONSE_BYTES {
+        return Err(Error::quick_tunnel_response(
+            "response exceeded 1 MiB limit",
+        ));
+    }
+    Ok(buffer)
 }
 
 fn root_store() -> rustls::RootCertStore {
@@ -238,7 +251,50 @@ fn find_crlf(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{connect_any, parse_http_response};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::{connect_any, parse_http_response, read_response};
+
+    /// Yields `data`, then fails the way rustls does when the peer closes
+    /// the TCP connection without a TLS `close_notify`.
+    struct UncleanClose(std::io::Cursor<Vec<u8>>);
+
+    impl tokio::io::AsyncRead for UncleanClose {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buffer.filled().len();
+            let polled = Pin::new(&mut self.0).poll_read(context, buffer);
+            if buffer.filled().len() == before {
+                return Poll::Ready(Err(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            polled
+        }
+    }
+
+    #[tokio::test]
+    async fn response_survives_a_close_without_close_notify() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        let bytes = read_response(UncleanClose(std::io::Cursor::new(response.clone())))
+            .await
+            .expect("the whole response arrived");
+        assert_eq!(bytes, response);
+        let (status, body) = parse_http_response(&bytes).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn response_cut_short_by_an_unclean_close_is_rejected() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello".to_vec();
+        let bytes = read_response(UncleanClose(std::io::Cursor::new(response)))
+            .await
+            .unwrap();
+        assert!(parse_http_response(&bytes).is_err());
+    }
 
     #[tokio::test]
     async fn connect_falls_back_to_the_next_resolved_address() {

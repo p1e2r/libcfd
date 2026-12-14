@@ -210,6 +210,15 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
             "response result is missing id or hostname",
         ));
     }
+    let bare_hostname = result
+        .hostname
+        .strip_prefix("https://")
+        .unwrap_or(&result.hostname);
+    if rustls_pki_types::DnsName::try_from(bare_hostname).is_err() {
+        return Err(Error::quick_tunnel_response(
+            "response hostname is not a DNS name",
+        ));
+    }
     Ok(QuickTunnel {
         tunnel_identifier: result.identifier,
         name: result.name,
@@ -269,6 +278,41 @@ mod tests {
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("id or hostname"), "{error}");
+    }
+
+    #[test]
+    fn quick_response_rejects_hostname_that_is_not_a_dns_name() {
+        let response = |hostname: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "success": true,
+                "result": {
+                    "id": "6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f",
+                    "hostname": hostname,
+                    "account_tag": "a",
+                    "secret": "c2VjcmV0",
+                }
+            }))
+            .unwrap()
+        };
+        for hostname in [
+            "random.trycloudflare.com\r\nINFO forged",
+            "random.trycloudflare.com/path",
+            "user@random.trycloudflare.com",
+            "random trycloudflare com",
+            "https://",
+        ] {
+            assert!(
+                parse_response(&response(hostname)).is_err(),
+                "accepted {hostname:?}"
+            );
+        }
+        for hostname in [
+            "random.trycloudflare.com",
+            "https://random.trycloudflare.com",
+        ] {
+            let tunnel = parse_response(&response(hostname)).unwrap();
+            assert_eq!(tunnel.url(), "https://random.trycloudflare.com");
+        }
     }
 
     #[test]

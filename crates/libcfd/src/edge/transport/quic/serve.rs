@@ -165,7 +165,7 @@ async fn handle_quic_http(
     connect: ConnectRequest,
     stream: QuicStream,
 ) -> Result<()> {
-    let (reading, body_dropped) = oneshot::channel();
+    let (reading, mut body_dropped) = oneshot::channel();
     let request_body = RequestBody {
         stream: stream.clone(),
         _reading: reading,
@@ -175,9 +175,45 @@ async fn handle_quic_http(
     let method = request.method.clone();
     let (responder, receiver) = HttpResponder::channel();
     origin.http.handle(request, responder);
-    let response = match wait_for_origin(&stream, receiver).await? {
-        Ok(response) => response.without_forbidden_body(&method),
-        Err(message) => return write_stream_error(&stream, &message).await,
+    let answer = answer_http(&stream, receiver, &method);
+    tokio::pin!(answer);
+    let dropped = tokio::select! {
+        result = &mut answer => {
+            result?;
+            // A handler that still holds the body may be reading it; the
+            // stream is released when it drops the body.
+            tokio::time::timeout(BODY_DROP_TIMEOUT, body_dropped)
+                .await
+                .is_ok()
+        }
+        _ = &mut body_dropped => {
+            // Unread data counts against the connection's receive window,
+            // which all streams share. Left until a long response ends, it
+            // would hold up every other visitor's requests.
+            tokio::select! {
+                result = &mut answer => result?,
+                () = discard(stream.clone()) => answer.await?,
+            }
+            true
+        }
+    };
+    // Drain what the handler left of the request body so the edge's
+    // flow-control credit is not held forever.
+    if dropped {
+        drain_unread(&stream).await;
+    }
+    Ok(())
+}
+
+/// Waits for the handler's response and writes it to the edge.
+async fn answer_http(
+    stream: &QuicStream,
+    receiver: oneshot::Receiver<std::result::Result<Response, String>>,
+    method: &http::Method,
+) -> Result<()> {
+    let response = match wait_for_origin(stream, receiver).await? {
+        Ok(response) => response.without_forbidden_body(method),
+        Err(message) => return write_stream_error(stream, &message).await,
     };
 
     let mut response_stream = stream.clone();
@@ -199,15 +235,6 @@ async fn handle_quic_http(
     tracing::trace!(stream = stream.id(), "response sent");
 
     response_stream.finish();
-    // Drain what the handler left of the request body so the edge's
-    // flow-control credit is not held forever. A handler that still holds the
-    // body may be reading it; the stream is released when it drops the body.
-    if tokio::time::timeout(BODY_DROP_TIMEOUT, body_dropped)
-        .await
-        .is_ok()
-    {
-        drain_unread(stream).await;
-    }
     Ok(())
 }
 
@@ -427,7 +454,13 @@ fn encode_response_metadata(response: &Response) -> Vec<(String, String)> {
     metadata
 }
 
-async fn drain_unread(stream: QuicStream) {
+/// Reads and discards a request body until it ends.
+async fn discard(mut stream: QuicStream) {
+    let mut buffer = CopyBuffer::new();
+    while let Ok(1..) = stream.read(buffer.as_mut()).await {}
+}
+
+async fn drain_unread(stream: &QuicStream) {
     let mut drain = stream.clone();
     if !drain_within_limits(&mut drain, DRAIN_TIMEOUT).await {
         // Stop the read side so abandoned uploads beyond the drain limit do not hold the flow-control window open (cloudflared cancels the stream too).

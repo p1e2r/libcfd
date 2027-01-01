@@ -226,3 +226,61 @@ async fn response_continues_as_soon_as_the_edge_makes_room() {
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
 }
+
+/// A response body that stays open and idle, as an event stream does.
+struct OpenBody;
+
+impl futures_util::io::AsyncRead for OpenBody {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        _buffer: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// Uploads that no handler wants, on requests that stay open, must not take
+/// the receive window every other request needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_bodies_do_not_stall_other_requests() {
+    // Enough to fill the connection window of either backend.
+    const STREAMS: usize = 8;
+    const UNREAD: usize = 6 * 1024 * 1024;
+    let waiting = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let edge = serve(Origin::http(
+        move |mut request: Request, respond: HttpResponder| match request.method.as_str() {
+            "GET" => respond.send(ok(Body::from_reader(OpenBody))),
+            // Answers later, without the body.
+            "PUT" => waiting.lock().unwrap().push(respond),
+            _ => {
+                tokio::spawn(async move {
+                    let body = request.body.collect().await.unwrap();
+                    respond.send(ok(Body::from_bytes(body)));
+                });
+            }
+        },
+    ))
+    .await;
+    let mut open = Vec::new();
+    for index in 0..STREAMS {
+        let method = if index % 2 == 0 { "GET" } else { "PUT" };
+        let (mut send, receive) = soon(
+            "a request behind unread uploads",
+            edge.request_of(ConnectionType::Http, &[("HttpMethod", method)]),
+        )
+        .await;
+        // Blocks once a window is full.
+        let upload = vec![0u8; UNREAD];
+        let _ = tokio::time::timeout(Duration::from_millis(500), send.write_all(&upload)).await;
+        open.push((send, receive));
+    }
+    let response = soon("a request behind unread uploads", async {
+        let (mut send, mut receive) = edge.request().await;
+        send.write_all(b"small").await.unwrap();
+        send.finish().unwrap();
+        receive.read_to_end(4096).await.unwrap()
+    })
+    .await;
+    assert!(response.ends_with(b"small"));
+}

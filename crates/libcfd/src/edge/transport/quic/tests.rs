@@ -202,6 +202,25 @@ async fn response_finished_during_shutdown_arrives_whole() {
     assert!(response.len() > RESPONSE);
 }
 
+/// What a visitor sent before it left still reaches an origin that takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_sent_before_a_stop_reaches_the_origin() {
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    let (origin_side, mut application) = tokio::io::duplex(8);
+    let edge = serve(tcp_origin(Stream::from_io(origin_side.compat()))).await;
+    let (mut send, mut receive) = edge.request_of(ConnectionType::Tcp, &[]).await;
+    send.write_all(&[7u8; 1000]).await.unwrap();
+    send.finish().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    receive.stop(quinn::VarInt::from_u32(0)).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut received = Vec::new();
+    let reading = tokio::io::AsyncReadExt::read_to_end(&mut application, &mut received);
+    soon("the upload", reading).await.unwrap();
+    assert_eq!(received.len(), 1000);
+}
+
 /// A response larger than the edge's flow-control window goes on as soon as
 /// the edge makes room, not when some timer next retries the write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

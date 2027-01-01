@@ -8,6 +8,7 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -303,6 +304,43 @@ impl AsyncWrite for SendStreamWriter {
             let _ = self.send.send_data(Bytes::new(), true);
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+/// A [`SendStreamWriter`] that can be watched for a reset while something
+/// else writes to it.
+#[derive(Clone)]
+pub(crate) struct SharedWriter(Arc<Mutex<SendStreamWriter>>);
+
+impl SharedWriter {
+    pub(crate) fn new(send: h2::SendStream<Bytes>) -> Self {
+        Self(Arc::new(Mutex::new(SendStreamWriter::new(send))))
+    }
+
+    /// Resolves once the peer resets the stream.
+    pub(crate) fn poll_reset(
+        &self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<h2::Reason, h2::Error>> {
+        self.0.lock().unwrap().poll_reset(context)
+    }
+}
+
+impl AsyncWrite for SharedWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_write(context, buffer)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_flush(context)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.0.lock().unwrap()).poll_close(context)
     }
 }
 

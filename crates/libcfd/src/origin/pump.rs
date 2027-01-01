@@ -1,5 +1,7 @@
 //! Bidirectional byte pumping and WebSocket handshake helpers.
 
+use std::time::Duration;
+
 use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::origin::stream::Stream;
@@ -28,6 +30,31 @@ where
         copy_until_end(&mut origin_read, &mut edge_write, Direction::OriginToEdge),
     )
     .await;
+}
+
+/// How long an origin has to take what a visitor sent before it left.
+const DEPARTURE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Like [`pump`], but also ends soon after `gone` resolves, which tells that
+/// the edge gave up on the stream. The pump alone does not notice that while
+/// it waits for the origin, which may be for good.
+#[cfg_attr(not(edge_connection), allow(dead_code))]
+pub(crate) async fn pump_until<R, W>(
+    origin: Stream,
+    edge_read: R,
+    edge_write: W,
+    gone: impl Future<Output = ()>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let pumping = pump(origin, edge_read, edge_write);
+    tokio::pin!(pumping);
+    tokio::select! {
+        () = &mut pumping => return,
+        () = gone => {}
+    }
+    let _ = tokio::time::timeout(DEPARTURE_TIMEOUT, pumping).await;
 }
 
 /// The edge's side of the stream failed.
@@ -133,8 +160,6 @@ pub fn websocket_accept(challenge_key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 

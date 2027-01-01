@@ -9,8 +9,8 @@ use h2::server::SendResponse;
 
 use crate::error::{Error, Result};
 use crate::origin::{
-    Body, CopyBuffer, HttpResponder, Request, Response, TcpResponder, WebSocketResponder, pump,
-    wait_outcome,
+    Body, CopyBuffer, HttpResponder, Request, Response, Stream, TcpResponder, WebSocketResponder,
+    pump_until, wait_outcome,
 };
 
 use libcfd_rpc::CloudflaredHandler;
@@ -22,7 +22,7 @@ use super::headers::{
     INTERNAL_UPGRADE_HEADER, RESPONSE_METADATA_CLOUDFLARED, RESPONSE_METADATA_HEADER,
     encode_response_headers,
 };
-use super::stream::{ReceiveStreamReader, SendStreamWriter, answer_and_drain};
+use super::stream::{ReceiveStreamReader, SendStreamWriter, SharedWriter, answer_and_drain};
 use super::websocket_accept;
 
 pub(crate) async fn handle_stream(
@@ -100,13 +100,27 @@ async fn handle_h2_websocket(
         Err(message) => return write_h2_error(respond, &message),
     };
     let send = write_h2_headers(&mut respond, &connection.response)?;
-    pump(
-        connection.origin,
-        ReceiveStreamReader::new(body),
-        SendStreamWriter::new(send),
-    )
-    .await;
-    Ok(())
+    pump_until_reset(connection.origin, body, send).await
+}
+
+/// Pumps a WebSocket or TCP stream until both directions end or the edge
+/// resets the stream.
+async fn pump_until_reset(
+    origin: Stream,
+    body: RecvStream,
+    send: h2::SendStream<Bytes>,
+) -> Result<()> {
+    let writer = SharedWriter::new(send);
+    let mut reset = None;
+    // h2 keeps one waker per stream for writing and for resets. This task
+    // polls both, so neither replaces the other's.
+    let gone = std::future::poll_fn(|context| writer.poll_reset(context).map(|r| reset = Some(r)));
+    pump_until(origin, ReceiveStreamReader::new(body), writer.clone(), gone).await;
+    match reset {
+        None => Ok(()),
+        Some(Ok(reason)) => Err(Error::h2(format!("edge reset the stream: {reason}"))),
+        Some(Err(error)) => Err(Error::h2(error.to_string())),
+    }
 }
 
 async fn handle_h2_tcp(
@@ -143,13 +157,7 @@ async fn handle_h2_tcp(
         Body::empty(),
     );
     let send = write_h2_headers(&mut respond, &acknowledgement)?;
-    pump(
-        origin_stream,
-        ReceiveStreamReader::new(body),
-        SendStreamWriter::new(send),
-    )
-    .await;
-    Ok(())
+    pump_until_reset(origin_stream, body, send).await
 }
 
 async fn handle_h2_configuration(

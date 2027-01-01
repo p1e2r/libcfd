@@ -184,6 +184,27 @@ pub(crate) async fn unregister<S: AsyncStream + Unpin>(
     }
 }
 
+/// The answers of an edge server that registers a tunnel which is not remotely
+/// managed, and then says no more.
+#[cfg(all(test, feature = "quick-tunnel"))]
+#[rustfmt::skip]
+pub(crate) const REGISTERING_EDGE: &[&[u8]] = &[
+    // To question 0, the bootstrap.
+    &[
+        0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0,
+        0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 23, 0, 0, 0, 4, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    // To question 1, the registration: connection details.
+    &[
+        0, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0,
+        1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 1, 0,
+        37, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 130, 0, 0, 0, 9, 0, 0, 0, 34, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16, 108, 104, 114, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+    ],
+];
+
 #[cfg(test)]
 mod tests {
     use std::io;

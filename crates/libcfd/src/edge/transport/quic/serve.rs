@@ -20,7 +20,7 @@ use crate::edge::transport::quic::{QuicConnection, QuicStream};
 use crate::error::{Error, Result};
 use crate::origin::{
     Body, CopyBuffer, HttpResponder, Origin, Request, Response, Stream, TcpResponder,
-    WebSocketResponder, pump, wait_outcome,
+    WebSocketResponder, pump_until, wait_outcome,
 };
 
 const HEADER_KEY_PREFIX: &str = "HttpHeader:";
@@ -308,9 +308,16 @@ async fn wait_for_origin<T>(
 /// Pumps a WebSocket or TCP stream until both directions end or the edge
 /// stops the stream.
 async fn pump_until_stopped(origin: Stream, stream: &QuicStream) -> Result<()> {
-    tokio::select! {
-        () = pump(origin, stream.clone(), stream.clone()) => Ok(()),
-        () = stream.stopped() => Err(stopped_error(stream)),
+    let mut stopped = false;
+    let gone = async {
+        stream.stopped().await;
+        stopped = true;
+    };
+    pump_until(origin, stream.clone(), stream.clone(), gone).await;
+    if stopped {
+        Err(stopped_error(stream))
+    } else {
+        Ok(())
     }
 }
 

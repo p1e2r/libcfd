@@ -12,6 +12,8 @@ mod perf;
 mod register;
 pub(crate) mod stream;
 mod streams;
+#[cfg(all(test, feature = "quick-tunnel"))]
+mod tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -356,7 +358,7 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
-mod tests {
+mod connection_tests {
     use super::*;
 
     fn headers() -> http::HeaderMap {

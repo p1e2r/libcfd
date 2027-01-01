@@ -10,8 +10,9 @@
 //! [`StreamOrigin<TcpResponder>`](crate::StreamOrigin) has no axum adapter.
 //!
 //! This adapter schedules each router call with `tokio::spawn`, so dispatch
-//! requires an active Tokio runtime. Those spawned tasks are consumer-side
-//! work and are not aborted when a tunnel run shuts down or is dropped.
+//! requires an active Tokio runtime. As under `axum::serve`, a handler that
+//! has not answered yet is dropped when its visitor leaves, and also when the
+//! connection to the edge ends.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -28,8 +29,9 @@ use crate::origin::{Body, HttpOrigin, HttpResponder, Request, Response};
 ///
 /// Enabled by the `axum-origin` Cargo feature. Each call to
 /// [`HttpOrigin::handle`] clones the router and spawns a Tokio task to serve
-/// the request; those tasks are consumer-side work and are not aborted when a
-/// tunnel run shuts down or is dropped.
+/// the request. As under `axum::serve`, a handler that has not answered yet is
+/// dropped at its next await when its visitor leaves or the connection to the
+/// edge ends; spawn work that must finish regardless.
 pub struct AxumOrigin {
     router: axum::Router,
 }
@@ -47,10 +49,14 @@ impl AxumOrigin {
 }
 
 impl HttpOrigin for AxumOrigin {
-    fn handle(&self, request: Request, respond: HttpResponder) {
+    fn handle(&self, request: Request, mut respond: HttpResponder) {
         let router = self.router.clone();
         tokio::spawn(async move {
-            match serve_router(router, request).await {
+            let served = tokio::select! {
+                served = serve_router(router, request) => served,
+                () = respond.closed() => return,
+            };
+            match served {
                 Ok(response) => respond.send(response),
                 Err(error) => respond.fail(error.to_string()),
             }
@@ -276,5 +282,44 @@ mod tests {
             collected.extend_from_slice(&buffer[..bytes_read]);
         }
         assert_eq!(collected, b"abcdef12ghijklmno");
+    }
+
+    /// Hyper, which serves axum everywhere else, drops a handler's future when
+    /// its client goes away. A tunnel's visitor that leaves drops the
+    /// transport's receiver, so the handler must end here too.
+    #[tokio::test]
+    async fn handler_ends_when_the_visitor_leaves() {
+        use axum::Router;
+        use axum::routing::get;
+
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/poll",
+            get(move || {
+                let started_tx = started_tx.clone();
+                async move {
+                    // Held for as long as the handler runs.
+                    let (_running, ended) = tokio::sync::oneshot::channel::<()>();
+                    started_tx.send(ended).unwrap();
+                    std::future::pending::<()>().await;
+                }
+            }),
+        );
+        let origin = AxumOrigin::new(router);
+        let request = Request::new(
+            http::Method::GET,
+            "http://example.com/poll".parse().unwrap(),
+            http::HeaderMap::new(),
+            Body::empty(),
+        );
+        let (respond, receiver) = HttpResponder::channel();
+        origin.handle(request, respond);
+        let ended = started_rx.recv().await.unwrap();
+        // What both transports do once the edge resets or stops the stream.
+        drop(receiver);
+        tokio::time::timeout(std::time::Duration::from_secs(2), ended)
+            .await
+            .expect("the handler kept running after its visitor left")
+            .unwrap_err();
     }
 }

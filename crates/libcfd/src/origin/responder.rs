@@ -37,6 +37,13 @@ impl HttpResponder {
     pub fn fail(self, message: impl Into<String>) {
         let _ = self.tx.send(Err(message.into()));
     }
+
+    /// Resolves once nobody waits for the response any more: the visitor
+    /// left, or the connection ended.
+    #[cfg_attr(not(feature = "axum-origin"), allow(dead_code))]
+    pub(crate) async fn closed(&mut self) {
+        self.tx.closed().await;
+    }
 }
 
 /// Answers one WebSocket stream with the handshake and origin stream.

@@ -27,8 +27,9 @@ pub(crate) struct ServeAttempt {
     /// When the connection registered successfully, used to reset the
     /// reconnect backoff after a healthy connection period.
     pub registered_at: Option<std::time::Instant>,
-    /// Whether the QUIC connection ended with an idle timeout, which
-    /// cloudflared treats as an immediate reason to fall back to HTTP/2.
+    /// Whether the QUIC connection, or its handshake, ended with an idle
+    /// timeout, which cloudflared treats as an immediate reason to fall back
+    /// to HTTP/2.
     pub quic_timed_out: bool,
 }
 
@@ -109,12 +110,7 @@ async fn run_quic(
         _ = shutdown.notified() => None,
         result = tokio::time::timeout(
             control::RPC_TIMEOUT,
-            control::register(
-                &connection,
-                &tunnel,
-                &registration_options,
-                &configuration_json,
-            ),
+            control::register(&connection, &tunnel, &registration_options),
         ) => Some(result),
     };
     let Some(registration) = registration else {
@@ -125,9 +121,14 @@ async fn run_quic(
             quic_timed_out: false,
         };
     };
-    let (details, client) = match registration {
+    let (details, mut client) = match registration {
         Ok(Ok(registered)) => registered,
-        Ok(Err(error)) => return ServeAttempt::failed(error),
+        Ok(Err(error)) => {
+            return ServeAttempt {
+                quic_timed_out: connection.timed_out(),
+                ..ServeAttempt::failed(error)
+            };
+        }
         Err(_) => return ServeAttempt::failed(Error::quic("registration timed out")),
     };
     tracing::info!(
@@ -150,21 +151,27 @@ async fn run_quic(
             stop_accepting.clone(),
             grace_period,
         );
-        tokio::pin!(serving);
+        let leave = Event::new();
+        let controlling = async {
+            control::push_local_configuration(&mut client, &details, &configuration_json).await;
+            leave.notified().await;
+            // The edge routes requests here until it processes unregister, so keep accepting until it answers.
+            let _ = control::unregister(client, grace_period).await;
+            stop_accepting.fire();
+        };
+        tokio::pin!(serving, controlling);
         tokio::select! {
             _ = shutdown.notified() => {
-                // The edge routes requests here until it processes unregister, so keep accepting until it answers.
-                let unregister = async {
-                    let _ = control::unregister(client, grace_period).await;
-                    stop_accepting.fire();
-                };
-                let _ = tokio::join!(unregister, &mut serving);
+                leave.fire();
+                let _ = tokio::join!(controlling, serving);
                 None
             }
             result = &mut serving => {
-                let _ = control::unregister(client, grace_period).await;
+                leave.fire();
+                controlling.await;
                 Some(result)
             }
+            _ = &mut controlling => unreachable!("only ends after leaving"),
         }
     };
     let quic_timed_out = connection.timed_out();

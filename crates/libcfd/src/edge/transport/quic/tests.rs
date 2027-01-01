@@ -131,6 +131,51 @@ async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
     }
 }
 
+/// The configuration push after a registration is for display only. An edge
+/// server that never answers it has still registered the tunnel, and sends
+/// requests at once.
+#[cfg(feature = "quick-tunnel")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_configuration_push_does_not_hold_up_the_connection() {
+    let (endpoint, trusted) = edge_server(quinn::TransportConfig::default());
+    let connected = Arc::new(tokio::sync::Notify::new());
+    let connector = crate::EdgeConnector::new(crate::EdgeOptions {
+        transport: crate::Transport::Quic,
+        edge_addresses: vec![endpoint.local_addr().unwrap()],
+        load_system_roots: false,
+        ca_certificate_pem: Some(trusted.into_bytes()),
+        on_connected: Some({
+            let connected = connected.clone();
+            Arc::new(move || connected.notify_one())
+        }),
+        ..Default::default()
+    });
+    let running = connector.run(
+        crate::Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+        Origin::http(|_: Request, respond: HttpResponder| respond.send(ok(Body::empty()))),
+        std::future::pending(),
+    );
+    let edge = async {
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut control, _receive) = connection.accept_bi().await.unwrap();
+        for answer in crate::edge::control::REGISTERING_EDGE {
+            control.write_all(answer).await.unwrap();
+        }
+        connected.notified().await;
+        let (mut send, mut receive) = connection.open_bi().await.unwrap();
+        let head = request_head(ConnectionType::Http, &[]);
+        send.write_all(&head).await.unwrap();
+        send.finish().unwrap();
+        receive.read_to_end(4096).await.unwrap()
+    };
+    tokio::select! {
+        result = running => panic!("the run ended: {result:?}"),
+        response = tokio::time::timeout(Duration::from_secs(4), edge) => {
+            assert!(!response.expect("nothing was served").is_empty());
+        }
+    }
+}
+
 /// A handler may answer before it has read the whole request body, as one that
 /// saves an upload in the background does. The rest of the body is still its
 /// own.

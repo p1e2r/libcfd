@@ -30,15 +30,11 @@ pub(crate) async fn handle_control_stream(
     };
     let body = request.into_body();
     let bidirectional = H2Bidirectional::new(body, send);
-    let result = control::register_on_stream(
-        bidirectional,
-        &shared.tunnel,
-        &shared.registration_options,
-        &shared.configuration_json,
-    )
-    .await;
-    let client = match result {
-        Ok((_details, client)) => client,
+    let result =
+        control::register_on_stream(bidirectional, &shared.tunnel, &shared.registration_options)
+            .await;
+    let (details, mut client) = match result {
+        Ok(registered) => registered,
         Err(error) => {
             let _ = registration_tx.send(Err(error));
             return;
@@ -46,6 +42,7 @@ pub(crate) async fn handle_control_stream(
     };
     shared.registered.fire();
     let _ = registration_tx.send(Ok(()));
+    control::push_local_configuration(&mut client, &details, &shared.configuration_json).await;
     shared.control_shutdown.notified().await;
     let _ = control::unregister(client, shared.grace_period).await;
 }

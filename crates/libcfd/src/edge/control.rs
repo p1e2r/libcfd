@@ -86,8 +86,7 @@ pub(crate) fn socket_ip_bytes(address: &std::net::SocketAddr) -> Vec<u8> {
     }
 }
 
-/// Registers the tunnel with the edge on an open control stream and pushes
-/// the local configuration when the tunnel is not remotely managed.
+/// Registers the tunnel with the edge on an open control stream.
 ///
 /// Returns the registration details and the still-open client so the caller
 /// can unregister later.
@@ -96,13 +95,12 @@ pub(crate) async fn register(
     connection: &QuicConnection,
     tunnel: &Tunnel,
     options: &RegistrationOptions,
-    configuration_json: &[u8],
 ) -> Result<(
     libcfd_rpc::tunnel::ConnectionDetails,
     TunnelClient<QuicStream>,
 )> {
     let stream = connection.open_control_stream().await?;
-    register_on_stream(stream, tunnel, options, configuration_json).await
+    register_on_stream(stream, tunnel, options).await
 }
 
 /// Registers the tunnel over any control stream (QUIC stream 0 or the HTTP/2
@@ -111,7 +109,6 @@ pub(crate) async fn register_on_stream<S: AsyncStream + Unpin>(
     stream: S,
     tunnel: &Tunnel,
     options: &RegistrationOptions,
-    configuration_json: &[u8],
 ) -> Result<(libcfd_rpc::tunnel::ConnectionDetails, TunnelClient<S>)> {
     let rpc = libcfd_rpc::RpcClient::new(stream);
     let mut client = TunnelClient::new(rpc);
@@ -138,13 +135,28 @@ pub(crate) async fn register_on_stream<S: AsyncStream + Unpin>(
         }
     };
 
-    if !details.tunnel_is_remotely_managed
-        && let Err(error) = client.update_local_configuration(configuration_json).await
-    {
-        tracing::debug!("unable to push local configuration: {error}");
-    }
-
     Ok((details, client))
+}
+
+/// Tells the edge the local configuration of a registered tunnel that is not
+/// remotely managed.
+///
+/// The edge only shows it, so like cloudflared this has its own time limit and
+/// a failure is logged; neither undoes the registration.
+pub(crate) async fn push_local_configuration<S: AsyncStream + Unpin>(
+    client: &mut TunnelClient<S>,
+    details: &libcfd_rpc::tunnel::ConnectionDetails,
+    configuration_json: &[u8],
+) {
+    if details.tunnel_is_remotely_managed {
+        return;
+    }
+    let push = client.update_local_configuration(configuration_json);
+    match tokio::time::timeout(RPC_TIMEOUT, push).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!("unable to push local configuration: {error}"),
+        Err(_) => tracing::debug!("pushing local configuration timed out"),
+    }
 }
 
 /// Releases the bootstrapped capability and then finishes the stream, so the
@@ -183,6 +195,27 @@ pub(crate) async fn unregister<S: AsyncStream + Unpin>(
         }
     }
 }
+
+/// The answers of an edge server that registers a tunnel which is not remotely
+/// managed, and then says no more.
+#[cfg(all(test, feature = "quick-tunnel"))]
+#[rustfmt::skip]
+pub(crate) const REGISTERING_EDGE: &[&[u8]] = &[
+    // To question 0, the bootstrap.
+    &[
+        0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0,
+        0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 23, 0, 0, 0, 4, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    // To question 1, the registration: connection details.
+    &[
+        0, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0,
+        1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 1, 0,
+        37, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 130, 0, 0, 0, 9, 0, 0, 0, 34, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+        9, 10, 11, 12, 13, 14, 15, 16, 108, 104, 114, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0,
+    ],
+];
 
 #[cfg(test)]
 mod tests {

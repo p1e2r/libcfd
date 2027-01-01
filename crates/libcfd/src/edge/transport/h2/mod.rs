@@ -643,6 +643,29 @@ mod tests {
             .unwrap();
     }
 
+    /// The configuration push after a registration is for display only, so the
+    /// tunnel is registered whether or not the edge answers it.
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn unanswered_configuration_push_does_not_undo_the_registration() {
+        let (server, mut client) = test_support::pair().await;
+        let shared = test_support::shared(Origin::http(
+            |_: crate::origin::Request, _: crate::origin::HttpResponder| {},
+        ));
+        let _serving = crate::edge::OwnedTask::spawn(serve_connection(server, shared.clone()));
+        let request = http::Request::get("http://localhost/")
+            .header(INTERNAL_UPGRADE_HEADER, CONTROL_STREAM_UPGRADE)
+            .body(())
+            .unwrap();
+        let (_response, mut send) = client.send_request(request, false).unwrap();
+        for answer in crate::edge::control::REGISTERING_EDGE {
+            send.send_data(Bytes::from_static(answer), false).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), shared.registered.notified())
+            .await
+            .expect("the registration waited for the configuration push");
+    }
+
     #[test]
     fn h2_classifier_detects_http() {
         assert_eq!(classify(&headers()), StreamType::Http);

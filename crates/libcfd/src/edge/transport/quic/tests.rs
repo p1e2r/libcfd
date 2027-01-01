@@ -32,7 +32,8 @@ async fn serve(origin: Origin) -> Edge {
     serve_with(quinn::TransportConfig::default(), origin).await
 }
 
-async fn serve_with(transport: quinn::TransportConfig, origin: Origin) -> Edge {
+/// A QUIC server on loopback, and the PEM certificate it has to be trusted by.
+fn edge_server(transport: quinn::TransportConfig) -> (quinn::Endpoint, String) {
     // Made afresh for each connection, so that no private key is in the tree.
     let edge = rcgen::generate_simple_self_signed(["quic.cftunnel.com".to_owned()]).unwrap();
     let key = PrivateKeyDer::Pkcs8(edge.signing_key.serialize_der().into());
@@ -45,9 +46,12 @@ async fn serve_with(transport: quinn::TransportConfig, origin: Origin) -> Edge {
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+    (endpoint, edge.cert.pem())
+}
 
+async fn serve_with(transport: quinn::TransportConfig, origin: Origin) -> Edge {
+    let (endpoint, trusted) = edge_server(transport);
     let peer = endpoint.local_addr().unwrap();
-    let trusted = edge.cert.pem();
     let accepting = async { endpoint.accept().await.unwrap().await.unwrap() };
     let (connection, connector) = tokio::join!(
         accepting,
@@ -81,17 +85,36 @@ async fn serve_with(transport: quinn::TransportConfig, origin: Origin) -> Edge {
     }
 }
 
+/// What the edge sends first on a request stream.
+fn request_head(connection_type: ConnectionType, metadata: &[(&str, &str)]) -> Vec<u8> {
+    let mut head = DATA_STREAM_PROTOCOL_SIGNATURE.to_vec();
+    head.extend_from_slice(PROTOCOL_V1);
+    head.extend(encode_connect_request(&ConnectRequest {
+        destination: "http://localhost/".into(),
+        connection_type,
+        metadata: metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+    }));
+    head
+}
+
 impl Edge {
     /// Opens a request stream and sends the request head.
     async fn request(&self) -> (quinn::SendStream, quinn::RecvStream) {
+        self.request_of(ConnectionType::Http, &[("HttpMethod", "POST")])
+            .await
+    }
+
+    /// Opens a stream of the given type and sends its head.
+    async fn request_of(
+        &self,
+        connection_type: ConnectionType,
+        metadata: &[(&str, &str)],
+    ) -> (quinn::SendStream, quinn::RecvStream) {
         let (mut send, receive) = self.connection.open_bi().await.unwrap();
-        let mut head = DATA_STREAM_PROTOCOL_SIGNATURE.to_vec();
-        head.extend_from_slice(PROTOCOL_V1);
-        head.extend(encode_connect_request(&ConnectRequest {
-            destination: "http://localhost/".into(),
-            connection_type: ConnectionType::Http,
-            metadata: vec![("HttpMethod".into(), "POST".into())],
-        }));
+        let head = request_head(connection_type, metadata);
         send.write_all(&head).await.unwrap();
         (send, receive)
     }

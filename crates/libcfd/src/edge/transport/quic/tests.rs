@@ -182,6 +182,41 @@ async fn handler_reads_the_whole_body_after_answering() {
     assert_eq!(read.unwrap(), UPLOAD);
 }
 
+/// cloudflared answers a request it cannot build with an error, which the edge
+/// turns into a page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unusable_request_is_answered_with_an_error() {
+    let edge = serve(Origin::http(|_: Request, _: HttpResponder| {})).await;
+    let mut url = request_head(ConnectionType::Http, &[]);
+    let host = b"localhost";
+    let position = url.windows(host.len()).position(|bytes| bytes == host);
+    url[position.unwrap()] = b'<';
+    let method = request_head(ConnectionType::Http, &[("HttpMethod", "G T")]);
+    for head in [url, method] {
+        let (mut send, mut receive) = edge.connection.open_bi().await.unwrap();
+        send.write_all(&head).await.unwrap();
+        send.finish().unwrap();
+        let response = receive.read_to_end(4096).await.expect("no answer");
+        assert!(response.windows(3).any(|status| status == b"502"));
+    }
+}
+
+/// As [`Request::headers`] says, and as over HTTP/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn internal_upgrade_header_does_not_reach_the_handler() {
+    const NAME: &str = "cf-cloudflared-proxy-connection-upgrade";
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let edge = serve(Origin::http(move |request: Request, _: HttpResponder| {
+        seen_tx.send(request.headers.contains_key(NAME)).unwrap();
+    }))
+    .await;
+    let header = format!("HttpHeader:{NAME}");
+    let _stream = edge
+        .request_of(ConnectionType::Http, &[(&header, "websocket")])
+        .await;
+    assert_eq!(soon("the request", seen_rx.recv()).await, Some(false));
+}
+
 /// Header values may hold any byte from 0x80 up, such as Latin-1 text in a
 /// cookie or a file name. cloudflared and HTTP/2 pass them on unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

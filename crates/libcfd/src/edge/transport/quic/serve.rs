@@ -23,6 +23,9 @@ use crate::origin::{
     WebSocketResponder, pump, wait_outcome,
 };
 
+/// Tells cloudflared what an HTTP/2 stream is for; no handler should see it.
+const INTERNAL_UPGRADE_HEADER: &str = "cf-cloudflared-proxy-connection-upgrade";
+
 const HEADER_KEY_PREFIX: &str = "HttpHeader:";
 /// Max bytes drained from an unread request body after the handler returns.
 const DRAIN_LIMIT: u64 = 256 * 1024;
@@ -170,7 +173,10 @@ async fn handle_quic_http(
         stream: stream.clone(),
         _reading: reading,
     };
-    let request = build_request(&connect, Body::from_reader(request_body))?;
+    let request = match build_request(&connect, Body::from_reader(request_body)) {
+        Ok(request) => request,
+        Err(error) => return write_stream_error(&stream, &error.to_string()).await,
+    };
 
     let method = request.method.clone();
     let (responder, receiver) = HttpResponder::channel();
@@ -219,7 +225,10 @@ async fn handle_quic_websocket(
     let Some(websocket) = &origin.websocket else {
         return write_stream_error(&stream, "no websocket origin handler").await;
     };
-    let request = build_request(&connect, Body::empty())?;
+    let request = match build_request(&connect, Body::empty()) {
+        Ok(request) => request,
+        Err(error) => return write_stream_error(&stream, &error.to_string()).await,
+    };
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
     let connection = match wait_for_origin(&stream, receiver).await? {
@@ -405,6 +414,7 @@ fn build_request(connect: &ConnectRequest<Vec<u8>>, body: Body) -> Result<Reques
             headers.append(header_name, header_value);
         }
     }
+    headers.remove(INTERNAL_UPGRADE_HEADER);
     let uri = http::Uri::try_from(connect.destination.as_str()).map_err(|error| {
         Error::quic(format!(
             "invalid request destination {:?}: {error}",

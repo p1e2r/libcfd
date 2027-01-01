@@ -15,7 +15,9 @@ use super::QuicConnection;
 use super::serve::serve_requests;
 use crate::edge::configuration::EdgeConfigurationHandler;
 use crate::edge::event::Event;
-use crate::origin::{Body, HttpResponder, Origin, Request, Response};
+use crate::origin::{
+    Body, HttpResponder, Origin, Request, Response, Stream, StreamOrigin, TcpResponder,
+};
 
 const GRACE_PERIOD: Duration = Duration::from_secs(2);
 
@@ -118,6 +120,20 @@ impl Edge {
         send.write_all(&head).await.unwrap();
         (send, receive)
     }
+}
+
+struct OneStream(std::sync::Mutex<Option<Stream>>);
+
+impl StreamOrigin<TcpResponder> for OneStream {
+    fn connect(&self, _request: Request, respond: TcpResponder) {
+        respond.stream(self.0.lock().unwrap().take().unwrap());
+    }
+}
+
+/// An origin whose first TCP request gets `stream`.
+fn tcp_origin(stream: Stream) -> Origin {
+    Origin::http(|_: Request, _: HttpResponder| {})
+        .with_tcp(OneStream(std::sync::Mutex::new(Some(stream))))
 }
 
 fn ok(body: Body) -> Response {

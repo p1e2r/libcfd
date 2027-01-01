@@ -107,16 +107,20 @@ impl H2EdgeConnection {
     }
 }
 
-/// The receive windows libcfd advertises on HTTP/2 edge connections, per
-/// stream and for the whole connection. cloudflared's Go `http2.Server`
-/// advertises 1 MiB for both; h2's default of 64 KiB limits each upload to
-/// 64 KiB per round trip to the edge.
-const RECEIVE_WINDOW: u32 = 1024 * 1024;
+/// The receive window libcfd advertises for each HTTP/2 stream, as
+/// cloudflared's Go `http2.Server` does. h2's default of 64 KiB limits each
+/// upload to 64 KiB per round trip to the edge.
+const STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
+/// The receive window all streams of a connection share. cloudflared
+/// advertises 1 MiB here too, but then one upload that its origin is slow to
+/// read holds up every other upload.
+const CONNECTION_RECEIVE_WINDOW: u32 = 16 * STREAM_RECEIVE_WINDOW;
 
 /// Requests that may be reset before they are accepted.
 const MAXIMUM_PENDING_RESETS: usize = 1 << 16;
 /// Overhead that unread small DATA frames may add up to; h2 counts up to 256
-/// bytes for each.
+/// bytes for each. The receive windows bound only the data itself, so this is
+/// what bounds the memory for uploads that arrive a few bytes at a time.
 const DATA_FRAME_BUDGET: usize = 64 * 1024 * 1024;
 
 /// libcfd's HTTP/2 server settings for edge connections.
@@ -130,11 +134,11 @@ fn server_builder() -> h2::server::Builder {
         // By default h2 closes the connection when more than 20 requests are reset before they
         // are accepted, and when a few hundred to a few thousand small DATA frames wait to be
         // read. Visitors cause both, by leaving or by sending small messages, and Go's server, as
-        // cloudflared sets it up, has neither limit. The receive window still bounds what is buffered.
+        // cloudflared sets it up, has neither limit.
         .max_pending_accept_reset_streams(MAXIMUM_PENDING_RESETS)
         .data_frame_budget(DATA_FRAME_BUDGET)
-        .initial_window_size(RECEIVE_WINDOW)
-        .initial_connection_window_size(RECEIVE_WINDOW);
+        .initial_window_size(STREAM_RECEIVE_WINDOW)
+        .initial_connection_window_size(CONNECTION_RECEIVE_WINDOW);
     builder
 }
 

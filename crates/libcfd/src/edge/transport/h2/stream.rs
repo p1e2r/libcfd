@@ -156,10 +156,20 @@ pub(crate) async fn drain_receive_stream(receive: &mut RecvStream, maximum_time:
     }
 }
 
+/// Reads and discards a request body until it ends.
+async fn discard_receive_stream(receive: &mut RecvStream) {
+    while let Some(Ok(chunk)) = receive.data().await {
+        let _ = receive.flow_control().release_capacity(chunk.len());
+    }
+}
+
 /// Answers the request and drains the part of its body that the handler did
 /// not read, as soon as the handler drops it. Unread data counts against the
 /// connection's receive window, which all streams share, so data left until a
-/// long response ends would hold up every other upload.
+/// long response ends would hold up every other upload. Dropping the stream
+/// instead would free that window, but h2 never takes the small DATA frames
+/// that then arrive off its budget, and closes the connection once that is
+/// used up.
 pub(crate) async fn answer_and_drain(
     answer: impl Future<Output = crate::error::Result<()>>,
     mut unread_body: oneshot::Receiver<RecvStream>,
@@ -172,12 +182,16 @@ pub(crate) async fn answer_and_drain(
             Ok(())
         }
         unread = &mut unread_body => {
-            let drain = async {
-                if let Ok(mut receive) = unread {
-                    drain_receive_stream(&mut receive, MAXIMUM_DRAIN_TIME).await;
-                }
+            let Ok(mut receive) = unread else {
+                return answer.await;
             };
-            tokio::join!(answer, drain).0
+            let result = tokio::select! {
+                result = &mut answer => result,
+                () = discard_receive_stream(&mut receive) => return answer.await,
+            };
+            result?;
+            drain_receive_stream(&mut receive, MAXIMUM_DRAIN_TIME).await;
+            Ok(())
         }
     }
 }

@@ -7,10 +7,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::*;
-use crate::origin::{HttpResponder, Request, Stream, StreamOrigin, TcpResponder};
+use crate::origin::{Body, HttpResponder, Request, Response, Stream, StreamOrigin, TcpResponder};
 
 /// How long something that should happen at once may take.
 const LIMIT: Duration = Duration::from_secs(3);
@@ -162,4 +162,95 @@ async fn data_sent_before_a_reset_reaches_the_origin() {
         .unwrap()
         .unwrap();
     assert_eq!(received.len(), 1000);
+}
+
+/// Sends `length` bytes as flow control allows.
+async fn upload(send: &mut h2::SendStream<Bytes>, length: usize) {
+    let mut data = Bytes::from(vec![7; length]);
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let capacity = std::future::poll_fn(|context| send.poll_capacity(context))
+            .await
+            .unwrap()
+            .unwrap();
+        send.send_data(data.split_to(capacity.min(data.len())), false)
+            .unwrap();
+    }
+}
+
+/// One visitor uploads to a handler that has not read the body yet; another
+/// visitor's upload must not wait for that handler.
+#[tokio::test]
+async fn one_unread_upload_does_not_stall_the_others() {
+    let (kept_tx, mut kept_rx) = mpsc::unbounded_channel();
+    let mut client = served(Origin::http(
+        move |mut request: Request, respond: HttpResponder| {
+            if request.uri.path() == "/slow" {
+                // Busy: it means to read the body later.
+                kept_tx.send((request, respond)).unwrap();
+                return;
+            }
+            tokio::spawn(async move {
+                let length = request.body.collect().await.unwrap().len();
+                respond.send(Response::new(
+                    http::StatusCode::OK,
+                    http::HeaderMap::new(),
+                    Body::from_bytes(length.to_string().into_bytes()),
+                ));
+            });
+        },
+    ))
+    .await;
+    let slow = http::Request::post("http://a/slow").body(()).unwrap();
+    let (_slow_response, mut slow_send) = client.send_request(slow, false).unwrap();
+    let _kept = kept_rx.recv().await.unwrap();
+    // As much as libcfd accepts for one stream that is not being read.
+    let filled = tokio::time::timeout(
+        Duration::from_secs(1),
+        upload(&mut slow_send, STREAM_RECEIVE_WINDOW as usize),
+    )
+    .await;
+    assert!(filled.is_ok(), "the first upload never filled its window");
+
+    let fast = http::Request::post("http://a/fast").body(()).unwrap();
+    let (response, mut send) = client.send_request(fast, false).unwrap();
+    let response = tokio::time::timeout(LIMIT, async {
+        upload(&mut send, 1000).await;
+        send.send_data(Bytes::new(), true).unwrap();
+        test_support::read_body(response.await.unwrap().into_body()).await
+    })
+    .await
+    .expect("another visitor's unread upload stalled this one");
+    assert_eq!(response.unwrap(), b"1000");
+}
+
+/// A visitor that uploads a byte at a time to a handler that dropped the body
+/// and has not answered yet must not use up h2's budget for small frames.
+#[tokio::test]
+async fn small_pieces_of_a_dropped_body_keep_the_connection() {
+    // Together well over the budget, each costing 255 bytes of it.
+    const PIECES: usize = DATA_FRAME_BUDGET / 255 + 512 * 1024 + 10_000;
+    let (kept_tx, mut kept_rx) = mpsc::unbounded_channel();
+    let mut client = served(Origin::http(move |_: Request, respond: HttpResponder| {
+        kept_tx.send(respond).unwrap()
+    }))
+    .await;
+    let request = http::Request::post("http://a/").body(()).unwrap();
+    let (response, mut send) = client.send_request(request, false).unwrap();
+    let respond = kept_rx.recv().await.unwrap();
+    for piece in 0..PIECES {
+        send.send_data(Bytes::from_static(b"x"), false)
+            .unwrap_or_else(|error| panic!("the connection ended at piece {piece}: {error}"));
+        if piece % 1000 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    send.send_data(Bytes::new(), true).unwrap();
+    respond.send(Response::new(
+        http::StatusCode::OK,
+        http::HeaderMap::new(),
+        Body::empty(),
+    ));
+    let response = tokio::time::timeout(LIMIT, response).await.unwrap();
+    assert_eq!(response.unwrap().status(), 200);
 }

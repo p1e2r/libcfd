@@ -52,7 +52,7 @@ pub(crate) async fn post_empty(
 
     let request = request_head(&uri, headers);
 
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = deadline(timeout);
     let response = tokio::time::timeout_at(deadline, async {
         let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
@@ -93,6 +93,14 @@ pub(crate) async fn post_empty(
     })??;
 
     parse_http_response(&response.bytes, response.unclean_close)
+}
+
+/// The moment `timeout` from now. `Duration::MAX`, for no time limit, would
+/// overflow an `Instant`, so what does becomes a year.
+fn deadline(timeout: Duration) -> tokio::time::Instant {
+    const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let now = tokio::time::Instant::now();
+    now.checked_add(timeout).unwrap_or_else(|| now + YEAR)
 }
 
 /// Builds the head of the bodyless POST request.
@@ -137,7 +145,7 @@ async fn connect_any<T, C: Future<Output = io::Result<T>>>(
     timeout: Duration,
     connect: impl Fn(SocketAddr) -> C,
 ) -> io::Result<T> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = deadline(timeout);
     let mut last_error = None;
     for (index, &address) in addresses.iter().enumerate() {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -156,7 +164,9 @@ async fn connect_any<T, C: Future<Output = io::Result<T>>>(
     Err(last_error.unwrap_or_else(|| io::Error::other("no addresses to connect to")))
 }
 
-/// Reads the response until the server closes the connection.
+/// Reads the response until all of it has arrived, as its framing shows, or
+/// the server closes the connection. Some servers and proxies keep the
+/// connection open although the request asks them to close it.
 ///
 /// Many servers close without a TLS `close_notify`, which rustls reports as
 /// `UnexpectedEof`. That ends the response, but the parser accepts it only
@@ -167,10 +177,15 @@ where
 {
     let mut bytes = Vec::new();
     let mut limited = stream.take((MAXIMUM_RESPONSE_BYTES + 1) as u64);
-    let unclean_close = match limited.read_to_end(&mut bytes).await {
-        Ok(_) => false,
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => true,
-        Err(error) => return Err(Error::quick_tunnel_request(error)),
+    let unclean_close = loop {
+        bytes.reserve(8 * 1024);
+        match limited.read_buf(&mut bytes).await {
+            Ok(0) => break false,
+            Ok(_) if is_complete(&bytes) => break false,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break true,
+            Err(error) => return Err(Error::quick_tunnel_request(error)),
+        }
     };
     if bytes.len() > MAXIMUM_RESPONSE_BYTES {
         return Err(Error::quick_tunnel_response(
@@ -195,23 +210,49 @@ fn root_store() -> rustls::RootCertStore {
     store
 }
 
-/// Parses a minimal HTTP/1.1 response into its status code and decoded body.
-///
-/// After an unclean close only a response whose explicit framing is complete
-/// is accepted; anything else may have been cut short.
-fn parse_http_response(bytes: &[u8], unclean_close: bool) -> Result<(u16, Vec<u8>)> {
-    let header_end = bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| {
-            if unclean_close {
-                unexpected_eof()
-            } else {
-                Error::quick_tunnel_response("missing response headers")
-            }
-        })?;
-    let head = std::str::from_utf8(&bytes[..header_end])
-        .map_err(|_| Error::quick_tunnel_response("response headers not utf-8"))?;
+/// How a response says where its body ends.
+#[derive(Clone, Copy)]
+enum Framing {
+    Length(usize),
+    Chunked,
+    /// The server closes the connection after it.
+    Close,
+}
+
+/// The head of the final response.
+struct Head {
+    status: u16,
+    framing: Framing,
+    /// Where the body starts.
+    length: usize,
+}
+
+/// Parses the response head, or returns `None` while it is incomplete.
+/// Skips interim (1xx) responses, which may come before the final one.
+fn parse_head(bytes: &[u8]) -> Result<Option<Head>> {
+    let mut start = 0;
+    loop {
+        let Some(head_length) = bytes[start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        else {
+            return Ok(None);
+        };
+        let head = std::str::from_utf8(&bytes[start..start + head_length])
+            .map_err(|_| Error::quick_tunnel_response("response headers not utf-8"))?;
+        start += head_length + 4;
+        let (status, framing) = parse_head_lines(head)?;
+        if !(100..200).contains(&status) {
+            return Ok(Some(Head {
+                status,
+                framing,
+                length: start,
+            }));
+        }
+    }
+}
+
+fn parse_head_lines(head: &str) -> Result<(u16, Framing)> {
     let mut lines = head.split("\r\n");
     let status_line = lines
         .next()
@@ -244,30 +285,53 @@ fn parse_http_response(bytes: &[u8], unclean_close: bool) -> Result<(u16, Vec<u8
             chunked = true;
         }
     }
-
-    let raw_body = &bytes[header_end + 4..];
-    let body = if chunked {
-        decode_chunked(raw_body).map_err(|error| {
-            if unclean_close {
-                unexpected_eof()
-            } else {
-                error
-            }
-        })?
-    } else if let Some(length) = content_length {
-        if raw_body.len() < length {
-            if unclean_close {
-                return Err(unexpected_eof());
-            }
-            return Err(Error::quick_tunnel_response("truncated response body"));
-        }
-        raw_body[..length].to_vec()
-    } else if unclean_close {
-        return Err(unexpected_eof());
-    } else {
-        raw_body.to_vec()
+    let framing = match content_length {
+        _ if chunked => Framing::Chunked,
+        Some(length) => Framing::Length(length),
+        None => Framing::Close,
     };
-    Ok((status, body))
+    Ok((status, framing))
+}
+
+/// Whether the framing of a response shows that all of it has arrived.
+fn is_complete(bytes: &[u8]) -> bool {
+    let Ok(Some(head)) = parse_head(bytes) else {
+        return false;
+    };
+    let body = &bytes[head.length..];
+    match head.framing {
+        Framing::Length(length) => body.len() >= length,
+        // The last chunk and the trailers end with an empty line.
+        Framing::Chunked => body.ends_with(b"\r\n\r\n") && decode_chunked(body).is_ok(),
+        Framing::Close => false,
+    }
+}
+
+/// Parses a minimal HTTP/1.1 response into its status code and decoded body.
+///
+/// After an unclean close only a response whose explicit framing is complete
+/// is accepted; anything else may have been cut short.
+fn parse_http_response(bytes: &[u8], unclean_close: bool) -> Result<(u16, Vec<u8>)> {
+    let cut_short = |error| {
+        if unclean_close {
+            unexpected_eof()
+        } else {
+            error
+        }
+    };
+    let head = parse_head(bytes)?
+        .ok_or_else(|| cut_short(Error::quick_tunnel_response("missing response headers")))?;
+    let raw_body = &bytes[head.length..];
+    let body = match head.framing {
+        Framing::Chunked => decode_chunked(raw_body).map_err(cut_short)?,
+        Framing::Length(length) => raw_body
+            .get(..length)
+            .ok_or_else(|| cut_short(Error::quick_tunnel_response("truncated response body")))?
+            .to_vec(),
+        Framing::Close if unclean_close => return Err(unexpected_eof()),
+        Framing::Close => raw_body.to_vec(),
+    };
+    Ok((head.status, body))
 }
 
 fn decode_chunked(mut remaining: &[u8]) -> Result<Vec<u8>> {
@@ -421,6 +485,41 @@ mod tests {
             .await
             .unwrap();
         assert!(parse_http_response(&bytes.bytes, bytes.unclean_close).is_err());
+    }
+
+    /// `Duration::MAX` is a common way to ask for no time limit.
+    #[tokio::test]
+    async fn unlimited_timeout_is_accepted() {
+        // Nothing listens on the port, so the request fails at once.
+        let url = "https://127.0.0.1:1/tunnel";
+        post_empty(url, &[], Duration::MAX, None).await.unwrap_err();
+    }
+
+    /// A proxy may ignore `Connection: close`, or reset the connection once it
+    /// has sent the response.
+    #[tokio::test]
+    async fn complete_response_does_not_wait_for_the_connection_to_end() {
+        use tokio::io::AsyncWriteExt as _;
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let (mut server, client) = tokio::io::duplex(4096);
+            for part in response.as_bytes().chunks(7) {
+                server.write_all(part).await.unwrap();
+            }
+            let reading = tokio::time::timeout(Duration::from_secs(2), read_response(client));
+            let read = reading.await.expect("waited for more").unwrap();
+            let (_, body) = parse_http_response(&read.bytes, read.unclean_close).unwrap();
+            assert_eq!(body, b"hello");
+        }
+    }
+
+    #[test]
+    fn interim_responses_are_skipped() {
+        let bytes = b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let (status, body) = parse_http_response(bytes, false).unwrap();
+        assert_eq!((status, body.as_slice()), (200, &b"{}"[..]));
     }
 
     async fn assert_unclean_close_is_unexpected_eof(response: &[u8]) {

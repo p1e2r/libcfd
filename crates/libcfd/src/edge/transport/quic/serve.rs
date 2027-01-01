@@ -97,7 +97,13 @@ pub(super) async fn serve_stream(
     configuration_handler: &EdgeConfigurationHandler,
     stream: QuicStream,
 ) -> Result<()> {
-    dispatch_stream(origin, configuration_handler, stream.clone()).await?;
+    if let Err(error) = dispatch_stream(origin, configuration_handler, stream.clone()).await {
+        // The handler may hold the request, and with it the stream, for as
+        // long as it likes. The edge must get the stream's slot back now.
+        stream.cancel_write();
+        stream.stop_read();
+        return Err(error);
+    }
     // Closing the connection drops what the edge has not received yet, so
     // the stream counts as in flight until it has.
     stream.delivered().await;
@@ -296,9 +302,12 @@ async fn handle_rpc_stream(
     configuration_handler: &EdgeConfigurationHandler,
 ) -> Result<()> {
     let result = serve_rpc_stream(stream.clone(), configuration_handler, RPC_TIMEOUT).await;
+    if let Err(error) = result {
+        tracing::debug!("edge RPC stream failed: {error}");
+    }
     // cloudflared closes the RPC stream gracefully however the exchange ended.
     stream.finish();
-    result
+    Ok(())
 }
 
 /// Serves an edge RPC stream for at most `timeout`, then lets it close, as
@@ -381,19 +390,17 @@ async fn write_response_preamble(
 async fn write_body(body: &mut Body, stream: &mut QuicStream) -> Result<()> {
     let stopped = stream.stopped();
     tokio::pin!(stopped);
-    let identifier = stream.id();
-    let stopped_error = || Error::quic(format!("edge stopped stream {identifier}"));
     if let Some(bytes) = body.take_bytes() {
         return tokio::select! {
             written = stream.write_all(&bytes) => written.map_err(Error::edge_io),
-            () = &mut stopped => Err(stopped_error()),
+            () = &mut stopped => Err(stopped_error(stream)),
         };
     }
     let mut buffer = CopyBuffer::new();
     loop {
         let bytes_read = tokio::select! {
             read = body.read(buffer.as_mut()) => read.map_err(Error::edge_io)?,
-            () = &mut stopped => return Err(stopped_error()),
+            () = &mut stopped => return Err(stopped_error(stream)),
         };
         if bytes_read == 0 {
             return Ok(());

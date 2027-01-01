@@ -284,3 +284,34 @@ async fn dropped_bodies_do_not_stall_other_requests() {
     .await;
     assert!(response.ends_with(b"small"));
 }
+
+/// A visitor that leaves during an upload gives its stream back even if the
+/// handler goes on holding the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_request_is_released_while_the_handler_holds_it() {
+    let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let edge = serve(Origin::http(
+        move |request: Request, respond: HttpResponder| {
+            let respond = if request.method == http::Method::GET {
+                respond.send(ok(Body::from_reader(OpenBody)));
+                None
+            } else {
+                Some(respond)
+            };
+            held_tx.send((request, respond)).unwrap();
+        },
+    ))
+    .await;
+    for method in ["POST", "GET"] {
+        let (send, mut receive) = edge
+            .request_of(ConnectionType::Http, &[("HttpMethod", method)])
+            .await;
+        let _held = held_rx.recv().await.unwrap();
+        receive.stop(quinn::VarInt::from_u32(0)).unwrap();
+        let stopped = soon("the end of the upload", send.stopped()).await;
+        assert!(stopped.unwrap().is_some(), "{method}");
+        soon("the end of the response", receive.received_reset())
+            .await
+            .unwrap();
+    }
+}

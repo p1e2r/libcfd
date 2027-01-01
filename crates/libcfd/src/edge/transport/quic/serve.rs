@@ -9,7 +9,7 @@ use futures_util::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use libcfd_rpc::quic::{
     ConnectRequest, ConnectResponse, ConnectionType, DATA_STREAM_PROTOCOL_SIGNATURE, HTTP_HOST_KEY,
     HTTP_METHOD_KEY, HTTP_STATUS_KEY, PROTOCOL_V1, RPC_STREAM_PROTOCOL_SIGNATURE,
-    encode_connect_response, read_connect_request,
+    encode_raw_connect_response, read_raw_connect_request,
 };
 use libcfd_rpc::{AsyncStream, CloudflaredHandler};
 use tokio::sync::oneshot;
@@ -129,7 +129,7 @@ async fn dispatch_stream(
         )));
     }
 
-    let connect = read_connect_request(&mut stream).await?;
+    let connect = read_raw_connect_request(&mut stream).await?;
     tracing::trace!(
         stream = stream.id(),
         connection_type = ?connect.connection_type,
@@ -162,7 +162,7 @@ impl AsyncRead for RequestBody {
 
 async fn handle_quic_http(
     origin: &Origin,
-    connect: ConnectRequest,
+    connect: ConnectRequest<Vec<u8>>,
     stream: QuicStream,
 ) -> Result<()> {
     let (reading, body_dropped) = oneshot::channel();
@@ -213,7 +213,7 @@ async fn handle_quic_http(
 
 async fn handle_quic_websocket(
     origin: &Origin,
-    connect: ConnectRequest,
+    connect: ConnectRequest<Vec<u8>>,
     stream: QuicStream,
 ) -> Result<()> {
     let Some(websocket) = &origin.websocket else {
@@ -240,7 +240,7 @@ async fn handle_quic_websocket(
 
 async fn handle_quic_tcp(
     origin: &Origin,
-    connect: ConnectRequest,
+    connect: ConnectRequest<Vec<u8>>,
     stream: QuicStream,
 ) -> Result<()> {
     let Some(tcp) = &origin.tcp else {
@@ -322,7 +322,7 @@ async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
     let mut response_stream = stream.clone();
     let connect_response = ConnectResponse {
         error: message.to_string(),
-        metadata: vec![(HTTP_STATUS_KEY.to_string(), "502".to_string())],
+        metadata: vec![(HTTP_STATUS_KEY.to_string(), b"502".to_vec())],
     };
     write_response_preamble(&mut response_stream, &connect_response).await?;
     response_stream.finish();
@@ -333,9 +333,9 @@ async fn write_stream_error(stream: &QuicStream, message: &str) -> Result<()> {
 /// in one write, so they leave in as few packets as possible.
 async fn write_response_preamble(
     stream: &mut QuicStream,
-    response: &ConnectResponse,
+    response: &ConnectResponse<Vec<u8>>,
 ) -> Result<()> {
-    let message = encode_connect_response(response);
+    let message = encode_raw_connect_response(response);
     let mut preamble = Vec::with_capacity(
         DATA_STREAM_PROTOCOL_SIGNATURE.len() + PROTOCOL_V1.len() + message.len(),
     );
@@ -378,7 +378,7 @@ async fn write_body(body: &mut Body, stream: &mut QuicStream) -> Result<()> {
     }
 }
 
-fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
+fn build_request(connect: &ConnectRequest<Vec<u8>>, body: Body) -> Result<Request> {
     let mut method = http::Method::GET;
     let mut headers = http::HeaderMap::new();
     for (key, value) in &connect.metadata {
@@ -387,17 +387,19 @@ fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
             method = if value.is_empty() {
                 http::Method::GET
             } else {
-                http::Method::from_bytes(value.as_bytes())
-                    .map_err(|_| Error::quic(format!("invalid request method {value:?}")))?
+                http::Method::from_bytes(value).map_err(|_| {
+                    let value = String::from_utf8_lossy(value);
+                    Error::quic(format!("invalid request method {value:?}"))
+                })?
             };
         } else if key == HTTP_HOST_KEY
-            && let Ok(header_value) = http::HeaderValue::from_str(value)
+            && let Ok(header_value) = http::HeaderValue::from_bytes(value)
         {
             headers.insert(http::header::HOST, header_value);
         } else if let Some(name) = key.strip_prefix(HEADER_KEY_PREFIX)
             && let (Ok(header_name), Ok(header_value)) = (
                 http::HeaderName::from_bytes(name.as_bytes()),
-                http::HeaderValue::from_str(value),
+                http::HeaderValue::from_bytes(value),
             )
         {
             headers.append(header_name, header_value);
@@ -412,17 +414,14 @@ fn build_request(connect: &ConnectRequest, body: Body) -> Result<Request> {
     Ok(Request::new(method, uri, headers, body))
 }
 
-fn encode_response_metadata(response: &Response) -> Vec<(String, String)> {
-    let mut metadata = vec![(
-        HTTP_STATUS_KEY.to_string(),
-        response.status.as_u16().to_string(),
-    )];
+fn encode_response_metadata(response: &Response) -> Vec<(String, Vec<u8>)> {
+    let status = response.status.as_str().as_bytes().to_vec();
+    let mut metadata = vec![(HTTP_STATUS_KEY.to_string(), status)];
     for (name, value) in response.headers.iter() {
-        let value_text = match value.to_str() {
-            Ok(text) => text.to_string(),
-            Err(_) => String::from_utf8_lossy(value.as_bytes()).to_string(),
-        };
-        metadata.push((format!("{HEADER_KEY_PREFIX}{name}"), value_text));
+        metadata.push((
+            format!("{HEADER_KEY_PREFIX}{name}"),
+            value.as_bytes().to_vec(),
+        ));
     }
     metadata
 }
@@ -467,7 +466,7 @@ mod tests {
 
     const TEST_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 
-    fn http_request() -> ConnectRequest {
+    fn http_request() -> ConnectRequest<Vec<u8>> {
         ConnectRequest {
             destination: "http://example.com/path".into(),
             connection_type: ConnectionType::Http,
@@ -494,7 +493,7 @@ mod tests {
         connect.metadata[0].1 = "GET /other".into();
         assert!(build_request(&connect, Body::empty()).is_err());
 
-        connect.metadata[0].1 = String::new();
+        connect.metadata[0].1 = Vec::new();
         let request = build_request(&connect, Body::empty()).unwrap();
         assert_eq!(request.method, http::Method::GET);
     }

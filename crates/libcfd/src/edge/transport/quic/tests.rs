@@ -182,6 +182,27 @@ async fn handler_reads_the_whole_body_after_answering() {
     assert_eq!(read.unwrap(), UPLOAD);
 }
 
+/// Header values may hold any byte from 0x80 up, such as Latin-1 text in a
+/// cookie or a file name. cloudflared and HTTP/2 pass them on unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn latin1_header_values_pass_unchanged() {
+    const VALUE: &[u8] = b"name=caf\xe9";
+    let edge = serve(Origin::http(|request: Request, respond: HttpResponder| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-echo", request.headers["cookie"].clone());
+        respond.send(Response::new(http::StatusCode::OK, headers, Body::empty()));
+    }))
+    .await;
+    let mut head = request_head(ConnectionType::Http, &[("HttpHeader:cookie", "name=caf#")]);
+    let position = head.iter().position(|&byte| byte == b'#').unwrap();
+    head[position] = 0xe9;
+    let (mut send, mut receive) = edge.connection.open_bi().await.unwrap();
+    send.write_all(&head).await.unwrap();
+    send.finish().unwrap();
+    let response = receive.read_to_end(4096).await.expect("the request failed");
+    assert!(response.windows(VALUE.len()).any(|window| window == VALUE));
+}
+
 /// An origin may end its side first and then read the visitor's upload slowly.
 /// All of it must arrive, or the origin takes a part of it for the whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

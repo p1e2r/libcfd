@@ -335,6 +335,23 @@ fn connect_messages_fit_in_one_segment() {
     );
 }
 
+#[test]
+fn metadata_entries_of_no_size_are_rejected() {
+    // A list of eight million entries that take up no space, in 48 bytes.
+    let entries: u64 = 8 * 1024 * 1024 - 64;
+    let words: [u64; 6] = [
+        5 << 32,           // one segment of five words
+        1 << 32 | 2 << 48, // root: one data word, two pointers
+        0,                 // type: http
+        0,                 // dest: null
+        1 | 7 << 32,       // metadata: a list of structs, no words
+        entries << 2,      // its tag: the number of entries
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let error = decode_connect_request_bytes(&bytes).err();
+    assert!(matches!(error, Some(RpcError::Protocol(_))), "{error:?}");
+}
+
 #[tokio::test]
 async fn read_message_round_trips_framed_message() {
     let (mut writer_half, reader_half) = tokio::io::duplex(4096);

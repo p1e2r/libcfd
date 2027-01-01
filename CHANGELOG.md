@@ -76,6 +76,10 @@ Each of these let a visitor of a tunnel hold up or end its connections (denial o
 - HTTP/2: the part of a request body that a handler does not read is discarded as soon as the handler drops the request. It used to be kept until the response ended, taking up the receive window that all requests on the connection share, so one upload to an endpoint that ignores it and answers with a long response (an event stream, a large download) could hold up every other upload.
 - HTTP/2: a request whose visitor leaves before the origin has answered ends at once. Its task used to wait until the handler answered, however long that took.
 - HTTP/2: requests that the `h2` crate rejects as malformed, such as a URL with a raw `<` in its query, no longer add up until the connection closes. After 1,024 of them over the life of a connection, h2 closed it and with it every request in progress.
+- `AxumOrigin` drops the handler of a request whose visitor left, as `axum::serve` does. It used to run to its end, so abandoned long polls piled up. Work that has to finish belongs in a task of its own.
+- WebSocket and TCP streams end when the visitor leaves, also over HTTP/2 after the visitor has ended its side, and while the origin takes no data. The origin still gets what was sent just before, within a second; over QUIC that was dropped.
+- HTTP/2: an upload that a handler reads slowly no longer stops the other uploads. The connection's receive window is now 16 times a stream's instead of the same size.
+- HTTP/2: uploads in very small pieces to handlers that dropped the body no longer add up until the `h2` crate closes the connection.
 - HTTP/2: visitors who leave at the same moment, or who send many small WebSocket messages or upload pieces, no longer make the `h2` crate close the connection. Its default limits for both are meant for a connection from one client, and closing it ended every request in progress.
 
 ### Performance

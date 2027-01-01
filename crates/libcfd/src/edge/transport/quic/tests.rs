@@ -315,3 +315,36 @@ async fn stopped_request_is_released_while_the_handler_holds_it() {
             .unwrap();
     }
 }
+
+/// How long a request waits that arrives behind `burst` requests whose
+/// visitors left at once.
+async fn wait_behind_burst(burst: usize) -> Duration {
+    let edge = serve(Origin::http(|_: Request, respond: HttpResponder| {
+        respond.send(ok(Body::empty()));
+    }))
+    .await;
+    let mut streams = Vec::new();
+    for _ in 0..burst {
+        streams.push(edge.request().await);
+    }
+    for (send, receive) in &mut streams {
+        let _ = send.reset(quinn::VarInt::from_u32(0));
+        let _ = receive.stop(quinn::VarInt::from_u32(0));
+    }
+    let started = std::time::Instant::now();
+    let (mut send, mut receive) = edge.request().await;
+    send.finish().unwrap();
+    receive.read_to_end(4096).await.unwrap();
+    started.elapsed()
+}
+
+/// The work for each abandoned request must not grow with their number, or a
+/// burst of them stops the connection for everyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_requests_do_not_hold_up_the_next_one() {
+    // It takes about a second and a half in a debug build, most of it in a
+    // check that quiche leaves out of release builds, and took 15 seconds when
+    // the driver went through all open streams on each wake.
+    let delay = wait_behind_burst(8_000).await;
+    assert!(delay < Duration::from_secs(7), "took {delay:?}");
+}

@@ -32,6 +32,8 @@ pub(crate) struct Inner {
     /// quiche lists every idle stream as writable, so waking them like
     /// writers would wake every open stream on each packet.
     pub(crate) stop_wakers: HashMap<u64, Waker>,
+    /// Streams the edge opened that the serve loop has not taken yet.
+    pub(crate) incoming: VecDeque<u64>,
     /// Streams handed to the serve loop and still held; the control stream
     /// (id 0) is served by the RPC client, not the request path.
     pub(crate) accepted: HashSet<u64>,
@@ -104,6 +106,7 @@ impl QuicConnection {
             read_wakers: HashMap::new(),
             write_wakers: HashMap::new(),
             stop_wakers: HashMap::new(),
+            incoming: VecDeque::new(),
             accepted: HashSet::from([0]),
             finished: VecDeque::new(),
             established: false,
@@ -169,10 +172,9 @@ impl QuicConnection {
                 if guard.closed {
                     return Ok(None);
                 }
-                guard
-                    .connection
-                    .readable()
-                    .find(|identifier| guard.accepted.insert(*identifier))
+                let identifier = guard.incoming.pop_front();
+                guard.accepted.extend(identifier);
+                identifier
             };
             if let Some(identifier) = identifier {
                 return Ok(Some(QuicStream::new(
@@ -515,18 +517,23 @@ pub(crate) async fn drive(
                 guard.established = true;
                 announce = true;
             }
-            for identifier in guard.connection.readable() {
+            // quiche returns each stream here once, until it becomes readable
+            // or writable anew. Going through all that are, on every wake,
+            // costs too much with thousands of streams open. A stream without
+            // a waker is not waiting: whoever holds it tries it first.
+            while let Some(identifier) = guard.connection.stream_readable_next() {
                 if let Some(waker) = guard.read_wakers.remove(&identifier) {
                     wake_read.push(waker);
                 } else if !guard.accepted.contains(&identifier) {
-                    // A stream the serve loop has not accepted yet.
+                    guard.incoming.push_back(identifier);
                     announce = true;
                 }
             }
-            for identifier in guard.connection.writable() {
+            while let Some(identifier) = guard.connection.stream_writable_next() {
                 if let Some(waker) = guard.write_wakers.remove(&identifier) {
                     wake_write.push(waker);
-                } else if guard.stop_wakers.contains_key(&identifier) {
+                }
+                if guard.stop_wakers.contains_key(&identifier) {
                     if guard.connection.stream_capacity(identifier).is_err() {
                         wake_write.extend(guard.stop_wakers.remove(&identifier));
                     }

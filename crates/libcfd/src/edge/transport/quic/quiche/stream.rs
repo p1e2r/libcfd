@@ -53,6 +53,10 @@ impl Drop for Shared {
             guard.accepted.remove(&self.stream_identifier);
         }
         if !guard.closed {
+            // quiche keeps a stream the edge stopped until the stop has been
+            // reported, and the driver sees each stop only once, maybe while
+            // this handle still existed.
+            let _ = guard.connection.stream_capacity(self.stream_identifier);
             // Stop the peer sending what nobody will read, and reset a write
             // side that was never finished: a FIN would pass a response cut
             // short (an aborted or panicked task) off as complete. Both are

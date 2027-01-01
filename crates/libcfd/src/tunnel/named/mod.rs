@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
-use super::{parse_tunnel_identifier, secret};
+use super::{json_error, parse_tunnel_identifier, secret};
 
 /// Named tunnel identity loaded from a credentials file or connector token.
 ///
@@ -54,7 +54,7 @@ impl NamedTunnel {
             Error::named_tunnel_credentials(format!("failed to read credentials file: {error}"))
         })?;
         let tunnel: NamedTunnel = serde_json::from_slice(&bytes)
-            .map_err(|error| Error::named_tunnel_credentials(error.to_string()))?;
+            .map_err(|error| Error::named_tunnel_credentials(json_error(&error)))?;
         tunnel.validate()
     }
 
@@ -64,7 +64,8 @@ impl NamedTunnel {
     /// `cloudflared tunnel run --token`, with keys `a` (account tag), `s`
     /// (base64 secret), `t` (tunnel id), and an optional `e` endpoint
     /// (matching cloudflared's `connection.TunnelToken`). Line breaks in the
-    /// token, such as the one that ends a token file, are ignored. `Debug`
+    /// token, such as the one that ends a token file, and spaces around it are
+    /// ignored. `Debug`
     /// redacts the registration secret; raw fields and serialization still
     /// contain it.
     ///
@@ -73,10 +74,11 @@ impl NamedTunnel {
     /// Returns an error if the token or embedded secret is invalid base64,
     /// the payload is invalid JSON, or required fields are missing or malformed.
     pub fn from_token(token: &str) -> Result<NamedTunnel> {
-        let raw = secret::decode(token).map_err(|error| {
+        let raw = secret::decode(token.trim()).map_err(|error| {
             Error::named_tunnel_credentials(format!("token is not valid base64: {error}"))
         })?;
         let payload: TokenPayload = serde_json::from_slice(&raw).map_err(|error| {
+            let error = json_error(&error);
             Error::named_tunnel_credentials(format!("token payload is not valid JSON: {error}"))
         })?;
         let secret = secret::decode(&payload.secret).map_err(|error| {
@@ -190,6 +192,7 @@ mod tests {
             format!("{token}\n"),
             format!("{token}\r\n"),
             format!("{first}\n{second}"),
+            format!(" {token} \n"),
         ] {
             let tunnel = NamedTunnel::from_token(&token).unwrap();
             assert_eq!(tunnel.tunnel_secret, b"top-secret");
@@ -205,6 +208,27 @@ mod tests {
         let payload = br#"{"a":"","s":"","t":"550e8400-e29b-41d4-a716-446655440000"}"#;
         let token = base64::engine::general_purpose::STANDARD.encode(payload);
         assert!(NamedTunnel::from_token(&token).is_err());
+    }
+
+    /// Errors end up in logs, so they must not repeat what may be a secret.
+    #[test]
+    fn errors_do_not_repeat_the_secret() {
+        let encode = |bytes: &str| base64::engine::general_purpose::STANDARD.encode(bytes);
+        for payload in [
+            r#""dG9wLXNlY3JldA==""#,
+            r#"{"a":"abc123","t":"550e8400-e29b-41d4-a716-446655440000","s":["dG9w"],"e":{}}"#,
+            r#"{"a":"abc123","t":"550e8400-e29b-41d4-a716-446655440000","s":"dG9w","e":["dG9w"]}"#,
+        ] {
+            let error = NamedTunnel::from_token(&encode(payload)).unwrap_err();
+            assert!(!error.to_string().contains("dG9w"), "{error}");
+        }
+
+        // A connector token saved as JSON in place of the credentials.
+        let token = encode(r#"{"a":"abc123","s":"dG9wLXNlY3JldA=="}"#);
+        let file = TempFile::unique("named-token-as-credentials");
+        std::fs::write(file.path(), format!("{token:?}")).unwrap();
+        let error = NamedTunnel::from_credentials_file(file.path()).unwrap_err();
+        assert!(!error.to_string().contains(&token), "{error}");
     }
 
     struct TempFile(std::path::PathBuf);

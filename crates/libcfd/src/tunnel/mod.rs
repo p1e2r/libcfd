@@ -120,9 +120,46 @@ where
     Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
+/// Longest run of outside text kept in an error message.
+const MAXIMUM_ERROR_TEXT_CHARS: usize = 512;
+
+/// Keeps outside text short and escapes its control characters, so
+/// an error message cannot carry forged log lines or terminal escapes.
+pub(crate) fn error_text(text: &str) -> String {
+    let mut excerpt = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if index == MAXIMUM_ERROR_TEXT_CHARS {
+            excerpt.push_str("...");
+            break;
+        }
+        if character.is_control() {
+            excerpt.extend(character.escape_default());
+        } else {
+            excerpt.push(character);
+        }
+    }
+    excerpt
+}
+
+/// Describes why JSON with credentials was rejected. serde_json quotes a value
+/// of the wrong kind in its message, and that value can be the secret.
+pub(crate) fn json_error(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    if error.is_data() && !text.starts_with("missing field") {
+        return format!(
+            "unexpected value at line {} column {}",
+            error.line(),
+            error.column()
+        );
+    }
+    text
+}
+
 pub(crate) fn parse_tunnel_identifier(identifier: &str) -> Result<[u8; 16]> {
     let uuid = uuid::Uuid::parse_str(identifier).map_err(|error| {
-        CrateError::invalid_tunnel_identifier(format!("{identifier:?}: {error}"))
+        let identifier = error_text(identifier);
+        let error = error_text(&error.to_string());
+        CrateError::invalid_tunnel_identifier(format!("\"{identifier}\": {error}"))
     })?;
     Ok(*uuid.as_bytes())
 }

@@ -12,6 +12,16 @@ where
     decode(&encoded).map_err(serde::de::Error::custom)
 }
 
+/// Like [`deserialize`], with `null` for no secret, as Go writes an unset one.
+#[cfg(feature = "quick-tunnel")]
+pub fn deserialize_or_null<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let encoded = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+    decode(&encoded).map_err(serde::de::Error::custom)
+}
+
 /// Decodes standard base64 and skips line breaks, as Go's decoder does.
 pub(crate) fn decode(encoded: &str) -> Result<Vec<u8>, base64::DecodeError> {
     let encoded: Vec<u8> = encoded

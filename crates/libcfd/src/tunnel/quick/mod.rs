@@ -9,10 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::socket::ConfigureSocket;
 
-use super::parse_tunnel_identifier;
-
-/// Longest run of server-supplied text kept in an error message.
-const MAXIMUM_ERROR_TEXT_CHARS: usize = 512;
+use super::{MAXIMUM_ERROR_TEXT_CHARS, error_text, json_error, parse_tunnel_identifier};
 
 /// Default quick tunnel service (trycloudflare.com).
 pub const DEFAULT_QUICK_SERVICE_URL: &str = "https://api.trycloudflare.com";
@@ -126,8 +123,10 @@ struct QuickTunnelResult {
     hostname: String,
     #[serde(default, deserialize_with = "super::null_as_default")]
     account_tag: String,
-    #[serde(default)]
-    #[serde(with = "crate::tunnel::secret")]
+    #[serde(
+        default,
+        deserialize_with = "crate::tunnel::secret::deserialize_or_null"
+    )]
     secret: Vec<u8>,
 }
 
@@ -175,29 +174,12 @@ fn parse_api_response(status: u16, body: &[u8]) -> Result<QuickTunnel> {
     parse_response(body)
 }
 
-/// Keeps server-supplied text short and escapes its control characters, so
-/// an error message cannot carry forged log lines or terminal escapes.
-fn error_text(text: &str) -> String {
-    let mut excerpt = String::new();
-    for (index, character) in text.chars().enumerate() {
-        if index == MAXIMUM_ERROR_TEXT_CHARS {
-            excerpt.push_str("...");
-            break;
-        }
-        if character.is_control() {
-            excerpt.extend(character.escape_default());
-        } else {
-            excerpt.push(character);
-        }
-    }
-    excerpt
-}
-
 /// Validates and decodes a quick tunnel API response body.
 pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
     let data: QuickTunnelResponse = serde_json::from_slice(body)
-        .map_err(|error| Error::quick_tunnel_response(error.to_string()))?;
-    if !data.success {
+        .map_err(|error| Error::quick_tunnel_response(json_error(&error)))?;
+    // Like cloudflared, take any error for a failure, whatever `success` says.
+    if !data.success || !data.errors.is_empty() {
         let message = data
             .errors
             .first()
@@ -211,6 +193,11 @@ pub(crate) fn parse_response(body: &[u8]) -> Result<QuickTunnel> {
     if result.identifier.is_empty() || result.hostname.is_empty() {
         return Err(Error::quick_tunnel_response(
             "response result is missing id or hostname",
+        ));
+    }
+    if result.account_tag.is_empty() || result.secret.is_empty() {
+        return Err(Error::quick_tunnel_response(
+            "response result is missing the account tag or secret",
         ));
     }
     parse_tunnel_identifier(&result.identifier)?;
@@ -290,6 +277,13 @@ mod tests {
             br#"{"success":true,"result":{"name":"","account_tag":"a","secret":"c2VjcmV0"}}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("id or hostname"), "{error}");
+    }
+
+    #[test]
+    fn quick_response_rejects_missing_credentials() {
+        let body = br#"{"success":true,"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","hostname":"random.trycloudflare.com"}}"#;
+        let error = parse_response(body).unwrap_err();
+        assert!(error.to_string().contains("secret"), "{error}");
     }
 
     #[test]
@@ -373,6 +367,37 @@ mod tests {
         let body = br#"{"success":false,"errors":[{"code":10000,"message":"nope"}]}"#;
         let error = parse_response(body).unwrap_err();
         assert!(error.to_string().contains("10000: nope"), "{error}");
+
+        // Go writes the unset fields of a refusal like this.
+        let body = br#"{"success":false,"result":{"id":"","name":"","hostname":"","account_tag":"","secret":null},"errors":[{"code":1015,"message":"too many"}]}"#;
+        let error = parse_response(body).unwrap_err();
+        assert!(error.to_string().contains("1015: too many"), "{error}");
+
+        // cloudflared fails on any error, also with `success` set.
+        let body = br#"{"success":true,"errors":[{"code":1101,"message":"degraded"}],"result":{"id":"6ea05ba1-9e0e-4f0d-9e9e-3d0f0f0f0f0f","hostname":"random.trycloudflare.com","account_tag":"a","secret":"c2VjcmV0"}}"#;
+        let error = parse_response(body).unwrap_err();
+        assert!(error.to_string().contains("1101: degraded"), "{error}");
+    }
+
+    /// Whichever field holds unexpected text, an error neither repeats much of
+    /// it nor passes its control characters on.
+    #[test]
+    fn quick_api_errors_about_fields_are_bounded_and_escaped() {
+        let long = "A".repeat(100_000);
+        let id = |id: &str| {
+            format!(
+                r#"{{"success":true,"result":{{"id":"{id}","hostname":"a.example","account_tag":"a","secret":"c2VjcmV0"}}}}"#
+            )
+        };
+        for body in [
+            format!(r#"{{"success":"{long}"}}"#),
+            id(&long),
+            id("6ea05ba1\\u001b[2J"),
+        ] {
+            let error = parse_response(body.as_bytes()).unwrap_err().to_string();
+            assert!(error.len() < 2048, "{} bytes", error.len());
+            assert!(!error.contains(char::is_control), "{error:?}");
+        }
     }
 
     #[test]

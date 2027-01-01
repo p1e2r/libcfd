@@ -348,3 +348,19 @@ async fn abandoned_requests_do_not_hold_up_the_next_one() {
     let delay = wait_behind_burst(8_000).await;
     assert!(delay < Duration::from_secs(7), "took {delay:?}");
 }
+
+/// A visitor that breaks off its side of a stream gets a reset for the other
+/// side, and the stream's slot is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_ends_when_the_edge_resets_only_its_own_side() {
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    let (origin_side, _application) = tokio::io::duplex(1024);
+    let edge = serve(tcp_origin(Stream::from_io(origin_side.compat()))).await;
+    let (mut send, mut receive) = edge.request_of(ConnectionType::Tcp, &[]).await;
+    // The origin is connected once the response starts.
+    receive.read_exact(&mut [0u8; 1]).await.unwrap();
+    send.reset(quinn::VarInt::from_u32(0)).unwrap();
+    let rest = soon("the end of the stream", receive.read_to_end(4096)).await;
+    assert!(rest.is_err(), "{rest:?}");
+}

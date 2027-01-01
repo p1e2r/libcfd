@@ -272,8 +272,12 @@ impl QuicStream {
     }
 
     /// Waits until the edge has received everything written to a finished
-    /// stream, or no longer wants it.
+    /// stream, or no longer wants it. Returns at once for a stream that was
+    /// not finished: dropping it resets it.
     pub(crate) async fn delivered(&self) {
+        if !self.halves.finished.load(Ordering::Relaxed) {
+            return;
+        }
         let stopped = self
             .halves
             .send

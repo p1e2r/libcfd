@@ -238,8 +238,6 @@ mod tests {
         assert_eq!(&received, b"ping");
     }
 
-    /// A read half whose stream was reset, as when the edge or the origin
-    /// drops a connection abruptly.
     #[test]
     fn copy_buffer_grows_only_when_reads_fill_it() {
         let mut buffer = CopyBuffer::new();
@@ -268,6 +266,8 @@ mod tests {
         contents
     }
 
+    /// A read half whose stream was reset, as when the edge or the origin
+    /// drops a connection abruptly.
     struct ResetReader;
 
     impl AsyncRead for ResetReader {

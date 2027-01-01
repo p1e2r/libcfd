@@ -48,6 +48,7 @@ async fn handle_h2_http(
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
     insert_host_header(&mut headers, &parts.uri);
+    join_cookies(&mut headers);
     let method = parts.method.clone();
     let (reader, unread_body) = ReceiveStreamReader::with_unread_return(body);
     let request = Request::new(parts.method, parts.uri, headers, Body::from_reader(reader));
@@ -92,6 +93,7 @@ async fn handle_h2_websocket(
     let mut headers = parts.headers;
     headers.remove(INTERNAL_UPGRADE_HEADER);
     insert_host_header(&mut headers, &parts.uri);
+    join_cookies(&mut headers);
     let request = Request::new(parts.method, parts.uri, headers, Body::empty());
     let (responder, receiver) = WebSocketResponder::channel();
     websocket.connect(request, responder);
@@ -300,6 +302,23 @@ fn insert_host_header(headers: &mut http::HeaderMap, uri: &http::Uri) {
     }
 }
 
+/// Joins the cookies an HTTP/2 client sent as separate fields, as RFC 9113
+/// section 8.2.3 requires before they reach a generic handler. Go's server
+/// does the same, and over QUIC they arrive joined. A handler that reads one
+/// `Cookie` header would otherwise miss the others.
+fn join_cookies(headers: &mut http::HeaderMap) {
+    let cookies: Vec<&[u8]> = headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .map(http::HeaderValue::as_bytes)
+        .collect();
+    if cookies.len() > 1
+        && let Ok(joined) = http::HeaderValue::from_bytes(&cookies.join(&b"; "[..]))
+    {
+        headers.insert(http::header::COOKIE, joined);
+    }
+}
+
 /// The TCP destination, like Go's `Request.Host`: the `Host` header or the
 /// whole `:authority`, port included.
 fn request_host(parts: &http::request::Parts) -> String {
@@ -321,6 +340,30 @@ mod tests {
     use super::*;
     #[cfg(feature = "quick-tunnel")]
     use std::time::Duration;
+
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn split_cookies_reach_the_handler_as_one() {
+        use super::super::test_support;
+
+        let (mut server, mut client) = test_support::pair().await;
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let shared = test_support::shared(crate::origin::Origin::http(
+            move |request: Request, _: HttpResponder| {
+                let cookies = request.headers.get_all("cookie").iter().cloned();
+                seen_tx.send(cookies.collect::<Vec<_>>()).unwrap();
+            },
+        ));
+        let request = http::Request::get("http://localhost/")
+            .header("cookie", "theme=dark")
+            .header("cookie", "session=abc")
+            .body(())
+            .unwrap();
+        let _response = client.send_request(request, true).unwrap();
+        let (request, respond) = server.accept().await.unwrap().unwrap();
+        let _ = handle_stream(request, respond, shared).await;
+        assert_eq!(seen_rx.recv().unwrap(), ["theme=dark; session=abc"]);
+    }
 
     #[cfg(feature = "quick-tunnel")]
     #[tokio::test]

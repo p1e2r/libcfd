@@ -182,6 +182,38 @@ async fn handler_reads_the_whole_body_after_answering() {
     assert_eq!(read.unwrap(), UPLOAD);
 }
 
+/// An origin may end its side first and then read the visitor's upload slowly.
+/// All of it must arrive, or the origin takes a part of it for the whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_reaches_an_origin_that_finished_first() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    const UPLOAD: usize = 60_000;
+    let (origin_side, mut application) = tokio::io::duplex(1024);
+    let edge = serve(tcp_origin(Stream::from_io(origin_side.compat()))).await;
+    let (mut send, mut receive) = edge.request_of(ConnectionType::Tcp, &[]).await;
+    application.shutdown().await.unwrap();
+    // The edge has the whole, empty reply.
+    receive.read_to_end(4096).await.unwrap();
+    send.write_all(&[7u8; UPLOAD]).await.unwrap();
+    send.finish().unwrap();
+
+    let mut received = 0;
+    let mut piece = [0u8; 1024];
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        match soon("the upload", application.read(&mut piece))
+            .await
+            .unwrap()
+        {
+            0 => break,
+            length => received += length,
+        }
+    }
+    assert_eq!(received, UPLOAD);
+}
+
 /// Shutting down right after a response ends must not cut off its last bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn response_finished_during_shutdown_arrives_whole() {

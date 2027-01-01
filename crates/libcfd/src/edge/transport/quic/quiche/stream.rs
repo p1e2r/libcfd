@@ -165,7 +165,7 @@ impl QuicStream {
     }
 
     /// Resolves once the edge stops the write side (STOP_SENDING) or the
-    /// stream or connection otherwise ends.
+    /// stream or connection otherwise ends before the write side finishes.
     pub(crate) fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
         let shared = self.shared.clone();
         std::future::poll_fn(move |context| {
@@ -176,13 +176,21 @@ impl QuicStream {
             // quiche answers a STOP_SENDING with a reset and marks the stream
             // writable, which the driver looks for.
             match guard.connection.stream_capacity(shared.stream_identifier) {
-                Ok(_) => {
+                result
+                    if result.is_ok()
+                        // quiche forgets a stream once both sides have ended
+                        // and the edge has everything. That is not a stop, and
+                        // data read from it may still be on its way to the
+                        // origin.
+                        || matches!(result, Err(quiche::Error::InvalidStreamState(_)))
+                            && shared.finished.load(Ordering::Relaxed) =>
+                {
                     guard
                         .stop_wakers
                         .insert(shared.stream_identifier, context.waker().clone());
                     Poll::Pending
                 }
-                Err(_) => Poll::Ready(()),
+                _ => Poll::Ready(()),
             }
         })
     }

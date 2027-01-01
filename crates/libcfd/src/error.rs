@@ -96,6 +96,15 @@ impl Error {
         Self::Edge(crate::edge::Error::EdgeDiscovery(message.into()))
     }
 
+    /// The edge did not answer the QUIC handshake, as where UDP is blocked.
+    #[cfg(quic_any)]
+    pub(crate) fn quic_handshake_timeout() -> Self {
+        Self::Edge(crate::edge::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the edge did not answer the quic handshake",
+        )))
+    }
+
     #[cfg(quic_any)]
     pub(crate) fn quic(message: impl Into<String>) -> Self {
         Self::Edge(crate::edge::Error::Quic(message.into()))

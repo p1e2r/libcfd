@@ -139,6 +139,9 @@ impl QuicConnection {
                 let guard = self.inner.lock().unwrap();
                 (guard.established, guard.closed, guard.close_reason.clone())
             };
+            if closed && self.timed_out() {
+                return Err(Error::quic_handshake_timeout());
+            }
             if closed {
                 return Err(Error::quic(format!(
                     "connection closed during handshake: {}",

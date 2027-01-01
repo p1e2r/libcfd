@@ -87,7 +87,13 @@ impl EdgeConnector {
         origin: Origin,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
-        if !self.options.edge_addresses.is_empty() && self.options.region.is_some() {
+        if !self.options.edge_addresses.is_empty()
+            && self
+                .options
+                .region
+                .as_ref()
+                .is_some_and(|region| !region.is_empty())
+        {
             return Err(EdgeError::EdgeDiscovery(
                 "`edge_addresses` and `region` options are mutually exclusive".into(),
             )
@@ -205,7 +211,10 @@ impl EdgeConnector {
                             result = &mut run => result,
                         }
                     }
-                    Err(error) => ServeAttempt::failed(error),
+                    Err(error) => ServeAttempt {
+                        quic_timed_out: is_timeout(&error),
+                        ..ServeAttempt::failed(error)
+                    },
                 };
                 if shutdown_flag.is_fired() {
                     return Ok(());
@@ -219,6 +228,10 @@ impl EdgeConnector {
                 let _ = quic_timed_out;
                 // The edge turned the connection away for a reason that has nothing to do with QUIC.
                 let mut rejected = false;
+                if registered_at.is_some() {
+                    // The edge knows the tunnel, so later rejections are a new matter.
+                    unauthorized_retries = 0;
+                }
                 match result {
                     Ok(()) => return Ok(()),
                     Err(Error::Edge(EdgeError::DuplicateConnection(_))) => {
@@ -310,6 +323,14 @@ impl EdgeConnector {
     }
 }
 
+/// Whether connecting failed because the edge never answered.
+fn is_timeout(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Edge(EdgeError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut
+    )
+}
+
 /// Establishes a connection for a transport and boxes it behind the
 /// [`EdgeConnection`] abstraction.
 async fn build_connection(
@@ -333,7 +354,7 @@ async fn build_connection(
                 ),
             )
             .await
-            .map_err(|_| Error::quic("edge connection timed out"))??;
+            .map_err(|_| Error::quic_handshake_timeout())??;
             Ok(Box::new(connection))
         }
         #[cfg(feature = "h2-edge")]
@@ -449,6 +470,23 @@ mod tests {
         assert_eq!(region(None).as_deref(), Some("us"));
         assert_eq!(region(Some("")).as_deref(), Some("us"));
         assert_eq!(region(Some("eu")).as_deref(), Some("eu"));
+    }
+
+    /// An empty region is no region, also next to explicit addresses.
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn empty_region_option_does_not_conflict_with_edge_addresses() {
+        let connector = EdgeConnector::new(EdgeOptions {
+            edge_addresses: vec![([127, 0, 0, 1], 1).into()],
+            region: Some(String::new()),
+            ..EdgeOptions::default()
+        });
+        let running = connector.run(
+            Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+            Origin::http(|_: crate::origin::Request, _: crate::origin::HttpResponder| {}),
+            std::future::ready(()),
+        );
+        running.await.unwrap();
     }
 
     #[cfg(quic_any)]
@@ -719,5 +757,112 @@ mod tests {
         );
         running.await.unwrap();
         assert_eq!(*applied.lock().unwrap(), [5, 6]);
+    }
+
+    /// What one connection attempt of a scripted edge comes to.
+    #[cfg(feature = "quick-tunnel")]
+    #[derive(Clone, Copy)]
+    enum Scripted {
+        /// Registers and breaks after a healthy time.
+        Healthy,
+        /// The edge does not know the tunnel (yet).
+        Unauthorized,
+    }
+
+    #[cfg(feature = "quick-tunnel")]
+    impl EdgeConnection for Scripted {
+        fn run(
+            self: Box<Self>,
+            _parameters: EdgeRunParameters,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ServeAttempt> + Send + 'static>> {
+            let attempt = match *self {
+                Self::Healthy => ServeAttempt {
+                    registered_at: Some(std::time::Instant::now()),
+                    ..ServeAttempt::failed(std::io::Error::other("connection lost").into())
+                },
+                Self::Unauthorized => ServeAttempt::failed(Error::registration(
+                    libcfd_rpc::tunnel::RegistrationFailure::Permanent(
+                        "Unauthorized: Tunnel not found".into(),
+                    ),
+                )),
+            };
+            Box::pin(std::future::ready(attempt))
+        }
+    }
+
+    /// A tunnel that runs for a long time may meet an edge server that does not
+    /// know it now and then. Rejections before it last registered must not count
+    /// toward giving up.
+    #[cfg(feature = "quick-tunnel")]
+    #[tokio::test]
+    async fn unauthorized_retries_start_over_after_a_registration() {
+        let script = [Scripted::Unauthorized, Scripted::Healthy].repeat(8);
+        let length = script.len();
+        let script = Mutex::new(script.into_iter());
+        let done = Arc::new(tokio::sync::Notify::new());
+        let connector = EdgeConnector::new(EdgeOptions {
+            backoff: Duration::ZERO,
+            grace_period: Duration::ZERO,
+            ..EdgeOptions::default()
+        });
+        let address = ([127, 0, 0, 1], 1).into();
+        let running = connector.run_on(
+            || std::future::ready(Ok(vec![EdgeAddress { address }])),
+            |_, _| {
+                let next = script.lock().unwrap().next();
+                if next.is_none() {
+                    done.notify_one();
+                }
+                std::future::ready(
+                    next.map(|next| Box::new(next) as Box<dyn EdgeConnection>)
+                        .ok_or_else(|| std::io::Error::other("script over").into()),
+                )
+            },
+            Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+            Origin::http(|_: crate::origin::Request, _: crate::origin::HttpResponder| {}),
+            {
+                let done = done.clone();
+                async move { done.notified().await }
+            },
+        );
+        let result = running.await;
+        let left = script.lock().unwrap().len();
+        assert!(
+            result.is_ok(),
+            "gave up for good after {} of {length} attempts: {result:?}",
+            length - left
+        );
+    }
+
+    /// Where a firewall drops UDP, the QUIC handshake ends with an idle timeout.
+    /// cloudflared falls back to HTTP/2 after the first one.
+    #[cfg(all(quic_any, feature = "h2-edge", feature = "quick-tunnel"))]
+    #[tokio::test]
+    async fn auto_falls_back_after_one_unanswered_handshake() {
+        // Takes QUIC's packets and never answers; HTTP/2 can connect.
+        let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = edge.local_addr().unwrap();
+        let _silent = std::net::UdpSocket::bind(address).unwrap();
+        let connector = EdgeConnector::new(EdgeOptions {
+            transport: Transport::Auto,
+            edge_addresses: vec![address],
+            backoff: Duration::ZERO,
+            ..EdgeOptions::default()
+        });
+        let started = std::time::Instant::now();
+        let running = connector.run(
+            Tunnel::quick(crate::tunnel::sample_quick_tunnel()),
+            Origin::http(|_: crate::origin::Request, _: crate::origin::HttpResponder| {}),
+            std::future::pending(),
+        );
+        tokio::select! {
+            result = running => panic!("the run ended: {result:?}"),
+            accepted = edge.accept() => { accepted.unwrap(); }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "HTTP/2 was first tried after {elapsed:?}"
+        );
     }
 }

@@ -74,9 +74,10 @@ impl QuicConnection {
             .0
             .connect(peer, EDGE_SNI)
             .map_err(|error| Error::quic(format!("connect failed: {error}")))?;
-        let connection = connecting
-            .await
-            .map_err(|error| Error::quic(format!("handshake failed: {error}")))?;
+        let connection = connecting.await.map_err(|error| match error {
+            quinn::ConnectionError::TimedOut => Error::quic_handshake_timeout(),
+            error => Error::quic(format!("handshake failed: {error}")),
+        })?;
         Ok(QuicConnection {
             connection,
             endpoint,
